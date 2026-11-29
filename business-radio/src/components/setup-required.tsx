@@ -3,7 +3,7 @@ import { AudioLines, CheckCircle2, Database, ExternalLink, ShieldCheck } from "l
 export function SetupRequired({ area }: { area: "admin" | "business" }) {
   return <main className="setup-shell">
     <section className="setup-card">
-      <div className="brand"><span className="brand-mark"><AudioLines size={20}/></span><span>business<span className="brand-light">radio</span></span></div>
+      <div className="brand"><span className="brand-mark"><AudioLines size={20}/></span><span>Beluga<span className="brand-light"> Radio</span></span></div>
       <span className="setup-kicker"><Database size={15}/> FIRST-TIME SETUP</span>
       <h1>Connect your radio platform</h1>
       <p className="setup-intro">This {area} workspace needs its Supabase connection before it can show real accounts or save changes. Add the settings in Vercel, then redeploy.</p>

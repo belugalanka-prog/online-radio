@@ -170,14 +170,14 @@ function SystemSettings({ configured, notify }: { configured: boolean; notify: (
 }
 
 function Brand() {
-  return <div className="brand"><span className="brand-mark"><AudioLines size={20} strokeWidth={2.3} /></span><span>business<span className="brand-light">radio</span></span></div>;
+  return <div className="brand"><span className="brand-mark"><AudioLines size={20} strokeWidth={2.3} /></span><span>Beluga<span className="brand-light"> Radio</span></span></div>;
 }
 
 function Sidebar({ active, setActive, mobile, close, displayName, roleLabel }: { active: string; setActive: (v: string) => void; mobile: boolean; close: () => void; displayName: string; roleLabel: string }) {
   const initials = displayName.split(/\s+/).filter(Boolean).slice(0, 2).map(word => word[0]).join("").toUpperCase() || "AD";
   return <aside className={"sidebar " + (mobile ? "sidebar-open" : "")}>
     <div className="sidebar-top"><Brand /><button className="icon-button sidebar-close" onClick={close} aria-label="Close menu"><X size={18} /></button></div>
-    <div className="workspace-switch"><span className="workspace-avatar">BR</span><span className="workspace-copy"><strong>Business Radio</strong><small>Platform workspace</small></span></div>
+    <div className="workspace-switch"><span className="workspace-avatar">BR</span><span className="workspace-copy"><strong>Beluga Radio</strong><small>Platform workspace</small></span></div>
     <div className="sidebar-nav">
       {navGroups.map(group => <div className="nav-group" key={group.title}><div className="nav-caption">{group.title}</div>
         {group.items.map(item => { const Icon = iconFor[item] || CircleHelp; return <button key={item} className={"nav-item " + (active === item ? "active" : "")} onClick={() => { setActive(item); close(); }}><Icon size={17} strokeWidth={1.8} /><span>{item}</span></button>; })}
@@ -381,7 +381,7 @@ function Overview({ setActive }: { setActive: (v: string) => void }) {
   const statValue = (value: number) => loadingValue || value.toLocaleString("en-LK");
 
   return <>
-    <PageHeading eyebrow={dateLabel} title="Platform overview" description="Live account, playback, subscription and device activity across Business Radio." action={<button className="button-primary" onClick={() => setActive("Businesses")}><Plus size={17} /> Add business</button>} />
+    <PageHeading eyebrow={dateLabel} title="Platform overview" description="Live account, playback, subscription and device activity across Beluga Radio." action={<button className="button-primary" onClick={() => setActive("Businesses")}><Plus size={17} /> Add business</button>} />
     {!configured && <div className="branch-loading">Connect Supabase to load live platform totals. Preview data is not included in these figures.</div>}
     {error && <div className="branch-loading">Could not load the live overview: {error}</div>}
     <section className="stats-grid">
@@ -960,7 +960,7 @@ export function Admin() {
   }, []);
   const showToast = (message: string) => { setToast(message); window.setTimeout(() => setToast(""), 2500); };
   const specialContent = active === "Ad campaigns" || active === "Seasonal campaigns" ? <AdminCampaignManager /> : ["Announcements", "Hourly announcements", "Scheduled announcements"].includes(active) ? <AdminAnnouncementManager kind={active} /> : ["Analytics", "Reports"].includes(active) ? <ReportsDashboard /> : active === "Playlists" ? <AdminPlaylistManager /> : null;
-  return <div className="app-shell"><Sidebar active={active} setActive={setActive} mobile={mobileMenu} close={() => setMobileMenu(false)} displayName={adminIdentity.displayName} roleLabel={adminIdentity.roleLabel} /><div className="main-area"><Header title={active} openMenu={() => setMobileMenu(true)} setActive={setActive} /><main className="content-area">{active === "Overview" ? <Overview setActive={setActive} /> : specialContent || <DataTable key={active} kind={active} />}</main><footer className="app-footer"><span>© 2026 Business Radio</span><span>Built for every branch to feel in sync.</span><span className="footer-links"><a href="mailto:support@businessradio.lk">Support</a></span></footer></div>{toast && <div className="toast"><Check size={16} />{toast}</div>}</div>;
+  return <div className="app-shell"><Sidebar active={active} setActive={setActive} mobile={mobileMenu} close={() => setMobileMenu(false)} displayName={adminIdentity.displayName} roleLabel={adminIdentity.roleLabel} /><div className="main-area"><Header title={active} openMenu={() => setMobileMenu(true)} setActive={setActive} /><main className="content-area">{active === "Overview" ? <Overview setActive={setActive} /> : specialContent || <DataTable key={active} kind={active} />}</main><footer className="app-footer"><span>© 2026 Beluga Radio</span><span>Built for every branch to feel in sync.</span><span className="footer-links"><a href="mailto:support@businessradio.lk">Support</a></span></footer></div>{toast && <div className="toast"><Check size={16} />{toast}</div>}</div>;
 }
 
 export default function Home() { return <Admin />; }

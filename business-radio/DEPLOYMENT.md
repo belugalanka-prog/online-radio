@@ -1,10 +1,10 @@
-# Deploy Business Radio with GitHub and Vercel
+# Deploy Beluga Radio with GitHub and Vercel
 
 This project needs a Supabase database before the admin and business workspaces can use live data. The Vercel setup page is intentional: it replaces the old preview dashboard so sample accounts cannot look like real customer records.
 
 ## 1. Publish the project to GitHub
 
-1. Download and extract `Business-Radio.zip`. Open the `Business-Radio` folder and confirm that `package.json`, `src`, and `supabase` are directly inside it.
+1. Download and extract `Beluga-Radio.zip`. Open the `Business-Radio` folder and confirm that `package.json`, `src`, and `supabase` are directly inside it.
 2. Install GitHub Desktop and sign in to the GitHub account that owns the repository.
 3. In GitHub Desktop, choose **File → Add Local Repository**. If the extracted folder is not a Git repository yet, choose the option to create a repository there.
 4. Keep the project folder as the repository root. The checked-in `.gitignore` excludes `.env` files, `node_modules`, and build output.

@@ -84,7 +84,7 @@ export default function AudioPlayer() {
   const [announcementSchedules, setAnnouncementSchedules] = useState<RemoteAnnouncement[]>([]);
   const [currentOverlay, setCurrentOverlay] = useState<QueuedOverlay | null>(null);
   const [overlayPlaying, setOverlayPlaying] = useState(false);
-  const [businessLabel, setBusinessLabel] = useState("Business Radio preview");
+  const [businessLabel, setBusinessLabel] = useState("Beluga Radio preview");
   const [branchLabel, setBranchLabel] = useState("No branch connected");
   const [activePlaylistName, setActivePlaylistName] = useState("No playlist assigned");
   const [branchTimezone, setBranchTimezone] = useState("Asia/Colombo");
@@ -134,7 +134,7 @@ export default function AudioPlayer() {
     album: localTrack.fileName,
     duration: localTrack.durationSeconds == null ? "—" : formatTime(localTrack.durationSeconds),
   } : noLiveTrack ? { title: "No music assigned", artist: "Ask your administrator to assign a playlist.", album: "Playback is paused", duration: "0:00" } : sampleTrack;
-  const displayedTrack = currentOverlay ? { title: currentOverlay.title, artist: currentOverlay.kind === "advertisement" ? "Sponsored audio" : "Business Radio announcement", album: currentOverlay.kind === "advertisement" ? "Central advertising campaign" : "Scheduled announcement" } : track;
+  const displayedTrack = currentOverlay ? { title: currentOverlay.title, artist: currentOverlay.kind === "advertisement" ? "Sponsored audio" : "Beluga Radio announcement", album: currentOverlay.kind === "advertisement" ? "Central advertising campaign" : "Scheduled announcement" } : track;
   const duration = localTrack?.durationSeconds ?? (noLiveTrack ? 0 : durationOf(sampleTrack.duration));
   const refreshPlaybackRecords = useCallback(async () => {
     const events = await getLocalPlaybackEvents().catch(() => []);
@@ -174,7 +174,7 @@ export default function AudioPlayer() {
             setAdvertisements(allowedCached.filter(asset => asset.assetKind === "advertisement"));
             setAnnouncementSchedules(JSON.parse(safeStorageGet(cachedScheduleKey) || "[]") as RemoteAnnouncement[]);
             const savedConfig = JSON.parse(safeStorageGet(cachedPlayerConfigKey) || "null") as { business?: string; branch?: string; timezone?: string; playlist?: string | null; volume?: number; announcementBehavior?: string; shuffleEnabled?: boolean; repeatMode?: string; crossfadeSeconds?: number; heartbeatIntervalSeconds?: number } | null;
-          if(savedConfig){setBusinessLabel(savedConfig.business||"Business Radio");setBranchLabel(savedConfig.branch||"Branch");setBranchTimezone(savedConfig.timezone||"Asia/Colombo");setActivePlaylistName(savedConfig.playlist||"No playlist assigned");if(!volumeTouchedRef.current)setVolume(savedConfig.volume??70);setAnnouncementBehavior(savedConfig.announcementBehavior==="interrupt"?"interrupt":"song_boundary");if(!shuffleTouchedRef.current)setShuffleEnabled(Boolean(savedConfig.shuffleEnabled));if(!repeatTouchedRef.current)setRepeatMode(savedConfig.repeatMode==="playlist"||savedConfig.repeatMode==="track"?savedConfig.repeatMode:"off");setCrossfadeSeconds(Math.max(0,Number(savedConfig.crossfadeSeconds)||0));setHeartbeatIntervalSeconds(Math.min(600,Math.max(15,Number(savedConfig.heartbeatIntervalSeconds)||60)));}
+          if(savedConfig){setBusinessLabel(savedConfig.business||"Beluga Radio");setBranchLabel(savedConfig.branch||"Branch");setBranchTimezone(savedConfig.timezone||"Asia/Colombo");setActivePlaylistName(savedConfig.playlist||"No playlist assigned");if(!volumeTouchedRef.current)setVolume(savedConfig.volume??70);setAnnouncementBehavior(savedConfig.announcementBehavior==="interrupt"?"interrupt":"song_boundary");if(!shuffleTouchedRef.current)setShuffleEnabled(Boolean(savedConfig.shuffleEnabled));if(!repeatTouchedRef.current)setRepeatMode(savedConfig.repeatMode==="playlist"||savedConfig.repeatMode==="track"?savedConfig.repeatMode:"off");setCrossfadeSeconds(Math.max(0,Number(savedConfig.crossfadeSeconds)||0));setHeartbeatIntervalSeconds(Math.min(600,Math.max(15,Number(savedConfig.heartbeatIntervalSeconds)||60)));}
           }
         } catch { if (current) setAudioAssets(allowedCached.filter(asset => !asset.assetKind || asset.assetKind === "music")); }
       };
@@ -193,7 +193,7 @@ export default function AudioPlayer() {
           return;
         }
         if (current) {
-          setCredentialRequired(false); setCredentialError(""); setBusinessLabel(config.business || "Business Radio"); setBranchLabel(config.branch || "Branch");
+          setCredentialRequired(false); setCredentialError(""); setBusinessLabel(config.business || "Beluga Radio"); setBranchLabel(config.branch || "Branch");
           setBranchTimezone(config.timezone || "Asia/Colombo"); setActivePlaylistName(config.playlist || "No playlist assigned"); if (!volumeTouchedRef.current) setVolume(config.volume ?? 70); setAnnouncementBehavior(config.announcementBehavior === "interrupt" ? "interrupt" : "song_boundary");
           if (!shuffleTouchedRef.current) setShuffleEnabled(Boolean(config.shuffleEnabled));
           if (!repeatTouchedRef.current) setRepeatMode(config.repeatMode === "playlist" || config.repeatMode === "track" ? config.repeatMode : "off");
@@ -645,12 +645,12 @@ export default function AudioPlayer() {
 
   return <main className="player-shell">
     <header className="player-topbar">
-      <Link className="player-brand" href="/admin"><span className="brand-mark"><AudioLines size={19} /></span><span>business<span className="brand-light">radio</span></span></Link>
+      <Link className="player-brand" href="/admin"><span className="brand-mark"><AudioLines size={19} /></span><span>Beluga<span className="brand-light"> Radio</span></span></Link>
       <div className="player-location"><span className="location-live"><i />PLAYER LIVE</span><span className="player-location-name"><strong>{businessLabel}</strong><span>{branchLabel} <ChevronDown size={14} /></span></span></div>
       <div className="player-top-actions"><span className="player-connect" aria-live="polite">{online ? <Wifi size={15} /> : <WifiOff size={15} />}{online ? "Connected" : "Offline mode"}</span><a className="player-help" href="mailto:support@businessradio.lk"><CircleHelp size={18} /><span>Help</span></a><Link href="/business" className="exit-player">Exit player</Link></div>
     </header>
     <div className="player-main">
-      <div className="player-context"><span>{branchLabel.toUpperCase()}</span><i>·</i><span>BUSINESS RADIO PLAYER</span><span className="context-clock"><Clock3 size={14} /> {clock}</span></div>
+      <div className="player-context"><span>{branchLabel.toUpperCase()}</span><i>·</i><span>BELUGA RADIO PLAYER</span><span className="context-clock"><Clock3 size={14} /> {clock}</span></div>
       <section className="now-playing">
         <div className="artwork-wrap"><div className="album-art"><div className="art-orb orb-one"/><div className="art-orb orb-two"/><div className="art-orb orb-three"/><div className="album-glow"/><span>{displayedTrack.title.split(" ").slice(0, 2).map((word, index) => <span key={`${word}-${index}`}>{word}<br/></span>)}</span><small>{displayedTrack.artist}</small></div><span className="artwork-eq"><i/><i/><i/><i/><i/></span></div>
         <div className="now-playing-content">
@@ -669,7 +669,7 @@ export default function AudioPlayer() {
     </div>
     {(pending || hourlyPending) && <div className="player-toast"><Check size={16}/> {hourlyPending ? "Hourly announcement queued for the next song boundary." : "Test announcement will play after this song."}</div>}
     {showSyncIssues && <div className="review-backdrop"><section className="review-dialog sync-issues-dialog" role="dialog" aria-modal="true" aria-label="Playback records needing review"><button className="review-close" onClick={() => setShowSyncIssues(false)} aria-label="Close record list"><ChevronDown size={18}/></button><span className="eyebrow">LOCAL PLAYBACK RECORDS</span><h2>Records needing review</h2><p>These records remain on this device because the server rejected their event data. They are kept here and will not be retried automatically.</p><div className="sync-issues-list">{rejectedEvents.map(event => <article key={event.clientEventId}><strong>{event.title}</strong><span>{new Date(event.startedAt).toLocaleString()}</span><small>{event.syncError}</small></article>)}</div><div className="review-actions"><button className="button-primary" onClick={() => setShowSyncIssues(false)}>Close</button></div></section></div>}
-    {credentialRequired && <div className="review-backdrop"><form className="review-dialog payment-dialog" onSubmit={event => void connectDevice(event)}><span className="review-icon success"><Radio size={19}/></span><span className="eyebrow">DEVICE AUTHENTICATION</span><h2>Connect this player</h2><p>Paste the pairing credential generated for device <strong>{deviceId}</strong>. The player stores it locally and sends it only to the Business Radio server.</p>{credentialError && <div className="player-auth-error">{credentialError}</div>}<label className="review-note-label">Pairing credential<input type="password" value={credentialInput} onChange={event => setCredentialInput(event.target.value)} autoComplete="off" spellCheck={false} required placeholder="64 character device credential" /></label><div className="review-actions"><button type="button" className="button-secondary" onClick={() => { safeStorageRemove(`business-radio-device-token:${deviceId}`); setCredentialInput(""); setCredentialError("Enter a device credential to connect."); }}>Clear saved credential</button><button className="button-primary">Connect player</button></div><small className="payment-footnote">Offline cached audio is available only until its authorization window expires.</small></form></div>}
+    {credentialRequired && <div className="review-backdrop"><form className="review-dialog payment-dialog" onSubmit={event => void connectDevice(event)}><span className="review-icon success"><Radio size={19}/></span><span className="eyebrow">DEVICE AUTHENTICATION</span><h2>Connect this player</h2><p>Paste the pairing credential generated for device <strong>{deviceId}</strong>. The player stores it locally and sends it only to the Beluga Radio server.</p>{credentialError && <div className="player-auth-error">{credentialError}</div>}<label className="review-note-label">Pairing credential<input type="password" value={credentialInput} onChange={event => setCredentialInput(event.target.value)} autoComplete="off" spellCheck={false} required placeholder="64 character device credential" /></label><div className="review-actions"><button type="button" className="button-secondary" onClick={() => { safeStorageRemove(`business-radio-device-token:${deviceId}`); setCredentialInput(""); setCredentialError("Enter a device credential to connect."); }}>Clear saved credential</button><button className="button-primary">Connect player</button></div><small className="payment-footnote">Offline cached audio is available only until its authorization window expires.</small></form></div>}
     <audio ref={audioRef} hidden onTimeUpdate={updateAudioProgress}/><audio ref={overlayAudioRef} hidden/>
   </main>;
 }

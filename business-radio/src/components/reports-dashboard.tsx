@@ -13,7 +13,7 @@ function downloadCsv(rows: PlaybackRow[]) {
   const columns: (keyof PlaybackRow)[] = ["started_at","business_name","branch_name","device_name","event_kind","track_title","campaign_name","announcement_title","event_status","completed_at","recorded_offline"];
   const quote = (value: unknown) => `"${String(value ?? "").replaceAll('"','""')}"`;
   const data = [columns.join(","), ...rows.map(row => columns.map(column => quote(row[column])).join(","))].join("\r\n");
-  const url = URL.createObjectURL(new Blob([data], {type:"text/csv;charset=utf-8"})); const anchor = document.createElement("a"); anchor.href=url; anchor.download="business-radio-playback-report.csv"; anchor.click(); window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+  const url = URL.createObjectURL(new Blob([data], {type:"text/csv;charset=utf-8"})); const anchor = document.createElement("a"); anchor.href=url; anchor.download="beluga-radio-playback-report.csv"; anchor.click(); window.setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 
 export function ReportsDashboard() {

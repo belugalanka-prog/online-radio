@@ -3,7 +3,7 @@ import { headers } from "next/headers";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Business Radio — Audio, in sync",
+  title: "Beluga Radio — Audio for every branch",
   description: "Manage music, campaigns and announcements across every branch.",
 };
 

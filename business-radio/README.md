@@ -1,6 +1,6 @@
-# Business Radio
+# Beluga Radio
 
-Business Radio is a multi-tenant web platform for centrally managed music, branch playback, advertising campaigns, scheduled announcements, manual bank-transfer subscriptions and playback reports. The browser player runs independently at `/player/[deviceId]` and caches authorized audio for offline use.
+Beluga Radio is a multi-tenant web platform for centrally managed music, branch playback, advertising campaigns, scheduled announcements, manual bank-transfer subscriptions and playback reports. The browser player runs independently at `/player/[deviceId]` and caches authorized audio for offline use.
 
 This repository implements the first web release. It does not include the planned Windows/Tauri or Android players.
 
