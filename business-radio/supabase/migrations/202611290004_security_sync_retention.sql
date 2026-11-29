@@ -70,12 +70,15 @@ revoke all on function public.can_access_audio_catalog() from public;
 grant execute on function public.can_access_audio_catalog() to authenticated, service_role;
 
 drop policy if exists "signed in users read active categories" on public.categories;
+drop policy if exists "business members read active categories" on public.categories;
 create policy "business members read active categories" on public.categories
   for select to authenticated using (is_active and public.can_access_audio_catalog() or public.is_platform_admin());
 drop policy if exists "signed in users read active audio" on public.audio_assets;
+drop policy if exists "business members read active audio" on public.audio_assets;
 create policy "business members read active audio" on public.audio_assets
   for select to authenticated using (is_active and public.can_access_audio_catalog() or public.is_platform_admin());
 drop policy if exists "signed in users read tracks" on public.tracks;
+drop policy if exists "business members read active tracks" on public.tracks;
 create policy "business members read active tracks" on public.tracks
   for select to authenticated using (
     public.can_access_audio_catalog()
