@@ -1,9 +1,10 @@
 import { redirect } from "next/navigation";
 import { BusinessDashboard } from "@/components/business-dashboard";
-import { createSupabaseServerClient, isSupabaseServerConfigured } from "@/lib/supabase/server";
+import { SetupRequired } from "@/components/setup-required";
+import { createSupabaseServerClient, isBusinessRadioConfigured } from "@/lib/supabase/server";
 
 export default async function BusinessPage() {
-  if (!isSupabaseServerConfigured()) return <BusinessDashboard businessId="" canManageBusiness canManageBilling displayName="Amaya Chen" roleLabel="Business owner" />;
+  if (!isBusinessRadioConfigured()) return <SetupRequired area="business" />;
   const supabase = await createSupabaseServerClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect("/login?next=/business");

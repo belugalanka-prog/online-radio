@@ -17,14 +17,15 @@ export default function LoginPage() {
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setMessage("");
-    if (!configured) { setMessage("Connect a Supabase project in .env.local to enable sign in."); return; }
+    if (!configured) { setMessage("Sign-in is not connected yet. Add the Supabase settings in Vercel and redeploy."); return; }
     setBusy(true);
     try {
       const client = createSupabaseBrowserClient();
       const { error } = await client.auth.signInWithPassword({ email, password });
       if (error) throw error;
       const next = new URLSearchParams(window.location.search).get("next");
-      window.location.assign(next?.startsWith("/") ? next : "/admin");
+      const safeNext = next && next.startsWith("/") && !next.startsWith("//") && !next.includes("\\") ? next : "/admin";
+      window.location.assign(safeNext);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Sign in could not be completed.");
       setBusy(false);

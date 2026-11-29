@@ -5,6 +5,10 @@ export function isSupabaseServerConfigured() {
   return Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL && (process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY));
 }
 
+export function isBusinessRadioConfigured() {
+  return isSupabaseServerConfigured() && Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+}
+
 export async function createSupabaseServerClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;

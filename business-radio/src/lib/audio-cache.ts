@@ -40,6 +40,7 @@ export type CachedPlaybackEvent = {
   campaignId?: string | null;
   announcementScheduleId?: string | null;
   syncedAt: string | null;
+  syncError?: string | null;
 };
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -255,11 +256,29 @@ export async function markLocalPlaybackEventsSynced(clientEventIds: string[]): P
       const request = store.get(id);
       request.onsuccess = () => {
         const record = request.result as CachedPlaybackEvent | undefined;
-        if (record) store.put({ ...record, syncedAt: new Date().toISOString() });
+        if (record) store.put({ ...record, syncedAt: new Date().toISOString(), syncError: null });
       };
     }
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error ?? new Error("Could not mark playback records as synchronized."));
+  }).finally(() => db.close());
+}
+
+export async function markLocalPlaybackEventsRejected(events: Array<{ clientEventId: string; reason: string }>): Promise<void> {
+  if (!events.length) return;
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = db.transaction(EVENT_STORE, "readwrite");
+    const store = transaction.objectStore(EVENT_STORE);
+    for (const event of events) {
+      const request = store.get(event.clientEventId);
+      request.onsuccess = () => {
+        const record = request.result as CachedPlaybackEvent | undefined;
+        if (record && !record.syncedAt) store.put({ ...record, syncError: event.reason.slice(0, 240) });
+      };
+    }
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error ?? new Error("Could not record rejected playback events."));
   }).finally(() => db.close());
 }
 

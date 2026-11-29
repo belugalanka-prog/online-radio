@@ -14,6 +14,7 @@ type PlayerContext = { id: string; branch_id: string; device_name: string; statu
 type BranchContext = { id: string; business_id: string; name: string; timezone: string | null; status: string };
 type BusinessContext = { id: string; name: string; status: string; business_type: string | null };
 type AudioAsset = { id: string; title: string; artist: string | null; mime_type: string; storage_key: string; checksum_sha256: string; duration_seconds: number | null; file_size: number | string; is_active: boolean; asset_kind: string };
+const signedAudioUrls = new Map<string, { expiresAt: number; value: Promise<string | null> }>();
 
 function adminClient(): SupabaseClient {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -30,6 +31,25 @@ function validCredential(candidate: string, savedHash: string) {
 function jsonError(message: string, status: number) { return NextResponse.json({ error: message }, { status }); }
 function localDate(date: Date, timezone: string) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
+}
+async function getSignedAudioUrl(client: SupabaseClient, storageKey: string): Promise<string | null> {
+  const now = Date.now();
+  const cached = signedAudioUrls.get(storageKey);
+  if (cached && cached.expiresAt > now + 5 * 60_000) return cached.value;
+  for (const [key, entry] of signedAudioUrls) if (entry.expiresAt <= now) signedAudioUrls.delete(key);
+  const value = client.storage.from("business-radio-audio").createSignedUrl(storageKey, 3600)
+    .then(({ data, error }) => error ? null : data?.signedUrl ?? null)
+    .catch(() => null);
+  if (signedAudioUrls.size >= 2000) {
+    for (const key of signedAudioUrls.keys()) {
+      signedAudioUrls.delete(key);
+      if (signedAudioUrls.size < 1500) break;
+    }
+  }
+  signedAudioUrls.set(storageKey, { expiresAt: now + 55 * 60_000, value });
+  const signedUrl = await value;
+  if (!signedUrl) signedAudioUrls.delete(storageKey);
+  return signedUrl;
 }
 
 async function playerConfiguration(client: SupabaseClient, device: PlayerContext, branch: BranchContext, business: BusinessContext, subscriptionId: string, expiresAt: string) {
@@ -83,78 +103,92 @@ async function playerConfiguration(client: SupabaseClient, device: PlayerContext
       .select("position,track_id,tracks!inner(id,category_id,audio_assets!inner(title,artist,mime_type,storage_key,checksum_sha256,duration_seconds,file_size,is_active,asset_kind))")
       .eq("playlist_id", playlistId).eq("tracks.audio_assets.is_active", true).eq("tracks.audio_assets.asset_kind", "music").order("position").limit(200);
     if (tracksError) throw new Error("The active playlist could not be loaded.");
+    const eligibleRows: Array<{ row: (typeof rows extends (infer T)[] | null ? T : never); trackRow: Record<string, any>; asset: AudioAsset }> = [];
     for (const row of rows ?? []) {
       const trackRow = Array.isArray(row.tracks) ? row.tracks[0] : row.tracks;
       const asset = trackRow ? (Array.isArray(trackRow.audio_assets) ? trackRow.audio_assets[0] : trackRow.audio_assets) : null;
       if (smartCategoryIds.length && !smartCategoryIds.includes(trackRow?.category_id || "")) continue;
       if (!asset || !asset.is_active) continue;
-      const { data: signed, error: signedError } = await client.storage.from("business-radio-audio").createSignedUrl(asset.storage_key, 3600);
-      if (!signedError && signed?.signedUrl) tracks.push({ id: row.track_id, assetId: trackRow?.id, title: asset.title, artist: asset.artist || "Unknown artist", mimeType: asset.mime_type, checksum: asset.checksum_sha256, durationSeconds: asset.duration_seconds, sizeBytes: Number(asset.file_size), signedUrl: signed.signedUrl });
-      if (tracks.length >= 20) break;
+      eligibleRows.push({ row, trackRow, asset: asset as AudioAsset });
+      if (eligibleRows.length >= 20) break;
     }
+    const signedTracks = await Promise.all(eligibleRows.map(async ({ row, trackRow, asset }) => {
+      const signedUrl = await getSignedAudioUrl(client, asset.storage_key);
+      return signedUrl ? { id: row.track_id, assetId: trackRow.id, title: asset.title, artist: asset.artist || "Unknown artist", mimeType: asset.mime_type, checksum: asset.checksum_sha256, durationSeconds: asset.duration_seconds, sizeBytes: Number(asset.file_size), signedUrl } : null;
+    }));
+    tracks.push(...signedTracks.filter((track): track is NonNullable<typeof track> => Boolean(track)));
   }
 
-  const { data: campaignRows, error: campaignError } = await client.from("ad_campaigns")
+  const [branchCampaignTargets, businessCampaignTargets] = await Promise.all([
+    client.from("campaign_branches").select("campaign_id").eq("branch_id", branch.id),
+    client.from("campaign_businesses").select("campaign_id").eq("business_id", business.id),
+  ]);
+  if (branchCampaignTargets.error || businessCampaignTargets.error) throw new Error("Campaign targeting could not be loaded.");
+  const targetCampaignIds = [...new Set([...(branchCampaignTargets.data ?? []).map(row => row.campaign_id), ...(businessCampaignTargets.data ?? []).map(row => row.campaign_id)])];
+  const { data: campaignRows, error: campaignError } = targetCampaignIds.length ? await client.from("ad_campaigns")
     .select("id,name,advertiser_name,audio_asset_id,status,starts_at,ends_at,priority,daily_play_limit")
-    .in("status", ["active", "scheduled"]).lte("starts_at", nowIso).gt("ends_at", nowIso).order("priority", { ascending: false }).limit(20);
+    .in("id", targetCampaignIds).in("status", ["active", "scheduled"]).lte("starts_at", nowIso).gt("ends_at", nowIso).order("priority", { ascending: false }).limit(20) : { data: [], error: null };
   if (campaignError) throw new Error("Active advertisement schedules could not be loaded.");
   const campaignIds = (campaignRows ?? []).map(row => row.id);
-  const [branchTargets, businessTargets, schedules, assetRows, playEvents] = campaignIds.length ? await Promise.all([
-    client.from("campaign_branches").select("campaign_id,branch_id").in("campaign_id", campaignIds),
-    client.from("campaign_businesses").select("campaign_id,business_id").in("campaign_id", campaignIds),
+  const [schedules, assetRows, playEvents] = campaignIds.length ? await Promise.all([
     client.from("ad_schedules").select("campaign_id,schedule_type,interval_value,fixed_time,weekdays,operating_start,operating_end").in("campaign_id", campaignIds),
     client.from("audio_assets").select("id,title,artist,mime_type,storage_key,checksum_sha256,duration_seconds,file_size,is_active,asset_kind").in("id", (campaignRows ?? []).map(row => row.audio_asset_id)).eq("asset_kind", "advertisement").eq("is_active", true),
     client.from("playback_events").select("campaign_id,started_at").eq("branch_id", branch.id).eq("event_kind", "advertisement").eq("status", "completed").in("campaign_id", campaignIds).gte("started_at", new Date(Date.now() - 36 * 3600000).toISOString()),
-  ]) : [{ data: [], error: null }, { data: [], error: null }, { data: [], error: null }, { data: [], error: null }, { data: [], error: null }];
-  if (branchTargets.error || businessTargets.error || schedules.error || assetRows.error || playEvents.error) throw new Error("Campaign delivery configuration could not be loaded.");
-  const targetBranchIds = new Set((branchTargets.data ?? []).filter(row => row.branch_id === branch.id).map(row => row.campaign_id));
-  const targetBusinessIds = new Set((businessTargets.data ?? []).filter(row => row.business_id === business.id).map(row => row.campaign_id));
+  ]) : [{ data: [], error: null }, { data: [], error: null }, { data: [], error: null }];
+  if (schedules.error || assetRows.error || playEvents.error) throw new Error("Campaign delivery configuration could not be loaded.");
   const schedulesByCampaign = new Map((schedules.data ?? []).map(row => [row.campaign_id, row] as const));
   const assetsById = new Map(((assetRows.data ?? []) as AudioAsset[]).map(row => [row.id, row] as const));
   const day = localDate(now, timezone);
   const playsByCampaign = new Map<string, number>();
   for (const event of playEvents.data ?? []) if (localDate(new Date(event.started_at), timezone) === day) playsByCampaign.set(event.campaign_id, (playsByCampaign.get(event.campaign_id) || 0) + 1);
-  const advertisements: Array<Record<string, unknown>> = [];
-  for (const campaign of campaignRows ?? []) {
-    if (!targetBranchIds.has(campaign.id) && !targetBusinessIds.has(campaign.id)) continue;
+  const advertisementRows = (campaignRows ?? []).flatMap(campaign => {
     const asset = assetsById.get(campaign.audio_asset_id); const schedule = schedulesByCampaign.get(campaign.id);
-    if (!asset || !schedule) continue;
-    const { data: signed, error: signedError } = await client.storage.from("business-radio-audio").createSignedUrl(asset.storage_key, 3600);
-    if (signedError || !signed?.signedUrl) continue;
-    advertisements.push({ id: campaign.id, campaignId: campaign.id, assetId: asset.id, title: campaign.name, advertiser: campaign.advertiser_name, artist: asset.artist || campaign.advertiser_name, mimeType: asset.mime_type, checksum: asset.checksum_sha256, durationSeconds: asset.duration_seconds, sizeBytes: Number(asset.file_size), signedUrl: signed.signedUrl, startsAt: campaign.starts_at, endsAt: campaign.ends_at, priority: campaign.priority, dailyPlayLimit: campaign.daily_play_limit, playsToday: playsByCampaign.get(campaign.id) || 0, schedule: { type: schedule.schedule_type, interval: schedule.interval_value, time: schedule.fixed_time, weekdays: schedule.weekdays, operatingStart: schedule.operating_start, operatingEnd: schedule.operating_end } });
-  }
+    return asset && schedule ? [{ campaign, asset, schedule }] : [];
+  });
+  const advertisements = (await Promise.all(advertisementRows.map(async ({ campaign, asset, schedule }) => {
+    const signedUrl = await getSignedAudioUrl(client, asset.storage_key);
+    if (!signedUrl) return null;
+    return { id: campaign.id, campaignId: campaign.id, assetId: asset.id, title: campaign.name, advertiser: campaign.advertiser_name, artist: asset.artist || campaign.advertiser_name, mimeType: asset.mime_type, checksum: asset.checksum_sha256, durationSeconds: asset.duration_seconds, sizeBytes: Number(asset.file_size), signedUrl, startsAt: campaign.starts_at, endsAt: campaign.ends_at, priority: campaign.priority, dailyPlayLimit: campaign.daily_play_limit, playsToday: playsByCampaign.get(campaign.id) || 0, schedule: { type: schedule.schedule_type, interval: schedule.interval_value, time: schedule.fixed_time, weekdays: schedule.weekdays, operatingStart: schedule.operating_start, operatingEnd: schedule.operating_end } };
+  }))).filter((ad): ad is NonNullable<typeof ad> => Boolean(ad));
 
-  const { data: announcementRows, error: announcementError } = await client.from("announcement_schedules")
+  const { data: branchAnnouncementTargets, error: announcementTargetError } = await client.from("announcement_targets")
+    .select("schedule_id").eq("branch_id", branch.id);
+  if (announcementTargetError) throw new Error("Announcement targeting could not be loaded.");
+  const targetScheduleIds = [...new Set((branchAnnouncementTargets ?? []).map(row => row.schedule_id))];
+  const { data: announcementRows, error: announcementError } = targetScheduleIds.length ? await client.from("announcement_schedules")
     .select("id,title,announcement_kind,language,voice,timezone,schedule_type,schedule_config,priority,interrupt_playback,starts_at,ends_at,announcement_asset_id")
-    .eq("is_active", true).order("priority", { ascending: false }).limit(20);
+    .in("id", targetScheduleIds).eq("is_active", true).order("priority", { ascending: false }).limit(20) : { data: [], error: null };
   if (announcementError) throw new Error("Announcement schedules could not be loaded.");
   const scheduleIds = (announcementRows ?? []).map(row => row.id);
-  const [announcementTargets, announcementLinks] = scheduleIds.length ? await Promise.all([
-    client.from("announcement_targets").select("schedule_id,branch_id").in("schedule_id", scheduleIds).eq("branch_id", branch.id),
-    client.from("announcement_assets").select("id,audio_asset_id,language,announcement_type").in("id", (announcementRows ?? []).map(row => row.announcement_asset_id).filter((id): id is string => Boolean(id))),
-  ]) : [{ data: [], error: null }, { data: [], error: null }];
-  if (announcementTargets.error || announcementLinks.error) throw new Error("Announcement targeting could not be loaded.");
-  const targetedSchedules = new Set((announcementTargets.data ?? []).map(row => row.schedule_id));
-  const linkedAssets = new Map((announcementLinks.data ?? []).map(row => [row.id, row.audio_asset_id] as const));
-  const announcedAssetIds = [...new Set((announcementLinks.data ?? []).map(row => row.audio_asset_id))];
+  const announcementAssetIds = [...new Set((announcementRows ?? []).map(row => row.announcement_asset_id).filter((id): id is string => Boolean(id)))];
+  let announcementLinks: Array<{ id: string; audio_asset_id: string }> = [];
+  if (announcementAssetIds.length) {
+    const { data, error } = await client.from("announcement_assets").select("id,audio_asset_id,language,announcement_type").in("id", announcementAssetIds);
+    if (error) throw new Error("Announcement audio links could not be loaded.");
+    announcementLinks = (data ?? []) as Array<{ id: string; audio_asset_id: string }>;
+  }
+  const targetedSchedules = new Set(scheduleIds);
+  const linkedAssets = new Map(announcementLinks.map(row => [row.id, row.audio_asset_id] as const));
+  const announcedAssetIds = [...new Set(announcementLinks.map(row => row.audio_asset_id))];
   const { data: announcementAudioRows, error: announcementAudioError } = announcedAssetIds.length ? await client.from("audio_assets")
     .select("id,title,artist,mime_type,storage_key,checksum_sha256,duration_seconds,file_size,is_active,asset_kind").in("id", announcedAssetIds).eq("asset_kind", "announcement").eq("is_active", true) : { data: [], error: null };
   if (announcementAudioError) throw new Error("Announcement audio could not be loaded.");
   const audioById = new Map(((announcementAudioRows ?? []) as AudioAsset[]).map(asset => [asset.id, asset] as const));
-  const announcements: Array<Record<string, unknown>> = [];
-  for (const row of announcementRows ?? []) {
-    if (!targetedSchedules.has(row.id) || (row.starts_at && new Date(row.starts_at) > now) || (row.ends_at && new Date(row.ends_at) <= now)) continue;
+  const activeAnnouncementRows = (announcementRows ?? []).flatMap(row => {
+    if (!targetedSchedules.has(row.id) || (row.starts_at && new Date(row.starts_at) > now) || (row.ends_at && new Date(row.ends_at) <= now)) return [];
     const audioAssetId = row.announcement_asset_id ? linkedAssets.get(row.announcement_asset_id) : null;
     const asset = audioAssetId ? audioById.get(audioAssetId) : null;
+    if (!asset && row.announcement_kind !== "hourly") return [];
+    return [{ row, asset }];
+  });
+  const announcements = (await Promise.all(activeAnnouncementRows.map(async ({ row, asset }) => {
     let signedUrl: string | null = null;
     if (asset) {
-      const { data: signed, error: signedError } = await client.storage.from("business-radio-audio").createSignedUrl(asset.storage_key, 3600);
-      if (signedError || !signed?.signedUrl) continue;
-      signedUrl = signed.signedUrl;
+      signedUrl = await getSignedAudioUrl(client, asset.storage_key);
+      if (!signedUrl) return null;
     }
-    if (!asset && row.announcement_kind !== "hourly") continue;
-    announcements.push({ id: row.id, title: row.title, kind: row.announcement_kind, language: row.language, voice: row.voice, timezone: row.timezone, scheduleType: row.schedule_type, scheduleConfig: row.schedule_config, priority: row.priority, interruptPlayback: row.interrupt_playback, startsAt: row.starts_at, endsAt: row.ends_at, assetId: asset?.id || null, artist: asset?.artist || "Business Radio", mimeType: asset?.mime_type || null, checksum: asset?.checksum_sha256 || null, durationSeconds: asset?.duration_seconds || null, sizeBytes: asset ? Number(asset.file_size) : 0, signedUrl });
-  }
+    return { id: row.id, title: row.title, kind: row.announcement_kind, language: row.language, voice: row.voice, timezone: row.timezone, scheduleType: row.schedule_type, scheduleConfig: row.schedule_config, priority: row.priority, interruptPlayback: row.interrupt_playback, startsAt: row.starts_at, endsAt: row.ends_at, assetId: asset?.id || null, artist: asset?.artist || "Business Radio", mimeType: asset?.mime_type || null, checksum: asset?.checksum_sha256 || null, durationSeconds: asset?.duration_seconds || null, sizeBytes: asset ? Number(asset.file_size) : 0, signedUrl };
+  }))).filter((announcement): announcement is NonNullable<typeof announcement> => Boolean(announcement));
   return { device: { id: device.id, name: device.device_name }, business: business.name, branch: branch.name, timezone, playlist: playlist?.name || null, volume: settings?.volume ?? playlist?.default_volume ?? 70, shuffleEnabled: playlist?.shuffle_enabled ?? false, repeatMode: playlist?.repeat_mode ?? "off", crossfadeSeconds: playlist?.crossfade_seconds ?? 0, announcementBehavior: settings?.announcement_behavior || defaultAnnouncementBehavior, heartbeatIntervalSeconds, offlineValidUntil, subscriptionId, tracks, advertisements, announcements };
 }
 
@@ -182,28 +216,59 @@ export async function POST(request: NextRequest, context: { params: Promise<{ de
 
     const { error: heartbeatError } = await client.from("devices").update({ last_heartbeat_at: nowIso, last_sync_at: nowIso }).eq("id", device.id);
     if (heartbeatError) return jsonError("The player heartbeat could not be recorded.", 500);
-    await client.from("device_heartbeats").insert({ device_id: device.id, is_online: true, cache_bytes: typeof body.cacheBytes === "number" && Number.isFinite(body.cacheBytes) ? Math.min(2_000_000_000, Math.max(0, Math.floor(body.cacheBytes))) : 0, software_version: "web-1.0" });
+    const { data: recentHeartbeat } = await client.from("device_heartbeats").select("id").eq("device_id", device.id).gte("recorded_at", new Date(Date.now() - 5 * 60_000).toISOString()).limit(1).maybeSingle();
+    if (!recentHeartbeat) {
+      await client.from("device_heartbeats").insert({ device_id: device.id, is_online: true, cache_bytes: typeof body.cacheBytes === "number" && Number.isFinite(body.cacheBytes) ? Math.min(2_000_000_000, Math.max(0, Math.floor(body.cacheBytes))) : 0, software_version: "web-1.0" });
+    }
 
     if (body.action === "sync") {
-      const events = (Array.isArray(body.events) ? body.events : []).filter(event => event && typeof event === "object" && typeof event.audioId === "string" && typeof event.clientEventId === "string" && typeof event.status === "string" && typeof event.startedAt === "string").slice(0, 100);
+      const inputEvents = (Array.isArray(body.events) ? body.events : []).slice(0, 100);
+      const events = inputEvents.filter(event => event && typeof event === "object" && typeof event.audioId === "string" && typeof event.clientEventId === "string" && typeof event.status === "string" && typeof event.startedAt === "string");
       const possibleTrackIds = [...new Set(events.filter(event => !event.campaignId && !event.announcementScheduleId).map(event => event.audioId).filter(value => /^[0-9a-f-]{36}$/i.test(value)))];
       const { data: existingTracks } = possibleTrackIds.length ? await client.from("tracks").select("id").in("id", possibleTrackIds) : { data: [] };
       const trackIds = new Set((existingTracks ?? []).map(track => track.id));
-      const eventRows = events.filter(event => /^[0-9a-f-]{36}$/i.test(event.clientEventId) && ["started", "completed", "skipped", "missed", "failed"].includes(event.status) && !Number.isNaN(Date.parse(event.startedAt)))
-        .map(event => ({ device_id: device.id, branch_id: branch.id, track_id: !event.campaignId && !event.announcementScheduleId && trackIds.has(event.audioId) ? event.audioId : null,
+      const rejectedEvents: Array<{ clientEventId: string; reason: string }> = [];
+      for (const event of inputEvents) {
+        if (!event || typeof event.clientEventId !== "string" || !event.clientEventId) continue;
+        if (!/^[0-9a-f-]{36}$/i.test(event.clientEventId)) {
+          rejectedEvents.push({ clientEventId: event.clientEventId, reason: "Playback record ID is invalid." });
+          continue;
+        }
+        if (!events.includes(event) || !["started", "completed", "skipped", "missed", "failed"].includes(event.status) || Number.isNaN(Date.parse(event.startedAt))) {
+          rejectedEvents.push({ clientEventId: event.clientEventId, reason: "Playback record has invalid fields." });
+        }
+      }
+      const validEvents = events.filter(event => /^[0-9a-f-]{36}$/i.test(event.clientEventId) && ["started", "completed", "skipped", "missed", "failed"].includes(event.status) && !Number.isNaN(Date.parse(event.startedAt)));
+      const eventRows = validEvents.map(event => ({ clientEventId: event.clientEventId, row: { device_id: device.id, branch_id: branch.id, track_id: !event.campaignId && !event.announcementScheduleId && trackIds.has(event.audioId) ? event.audioId : null,
           campaign_id: event.campaignId && /^[0-9a-f-]{36}$/i.test(event.campaignId) ? event.campaignId : null,
           announcement_schedule_id: event.announcementScheduleId && /^[0-9a-f-]{36}$/i.test(event.announcementScheduleId) ? event.announcementScheduleId : null,
           event_kind: event.campaignId ? "advertisement" : event.announcementScheduleId || event.eventKind === "announcement" || event.audioId === "hourly-announcement" ? "announcement" : "music",
           status: event.status, started_at: event.startedAt, completed_at: event.completedAt && !Number.isNaN(Date.parse(event.completedAt)) ? event.completedAt : null,
-          recorded_offline: Boolean(event.recordedOffline), client_event_id: event.clientEventId }));
-      if (eventRows.length) {
-        const { error: eventError } = await client.from("playback_events").upsert(eventRows, { onConflict: "device_id,client_event_id", ignoreDuplicates: true });
-        if (eventError) return jsonError("Playback events could not be synchronized.", 500);
-      }
+          recorded_offline: Boolean(event.recordedOffline), client_event_id: event.clientEventId } }));
+      const acceptedEventIds: string[] = [];
+      const writeEventBatch = async (batch: typeof eventRows): Promise<void> => {
+        if (!batch.length) return;
+        const { error } = await client.from("playback_events").upsert(batch.map(item => item.row), { onConflict: "device_id,client_event_id", ignoreDuplicates: true });
+        if (!error) { acceptedEventIds.push(...batch.map(item => item.clientEventId)); return; }
+        if (batch.length > 1) {
+          const middle = Math.floor(batch.length / 2);
+          await writeEventBatch(batch.slice(0, middle));
+          await writeEventBatch(batch.slice(middle));
+          return;
+        }
+        rejectedEvents.push({ clientEventId: batch[0].clientEventId, reason: "Playback record failed server validation." });
+      };
+      await writeEventBatch(eventRows);
       const { error: currentError } = await client.from("devices").update({ current_track_id: trackIds.has(body.currentTrackId || "") ? body.currentTrackId : null }).eq("id", device.id);
       if (currentError) return jsonError("Current playback status could not be synchronized.", 500);
-      const config = await playerConfiguration(client, device as PlayerContext, branch as BranchContext, business as BusinessContext, subscription.id, subscription.expires_at);
-      return NextResponse.json({ synced: eventRows.length, ...config });
+      const [{ data: branchSettings, error: branchSettingsError }, { data: offlineSetting, error: offlineSettingError }] = await Promise.all([
+        client.from("branch_playback_settings").select("offline_cache_hours").eq("branch_id", branch.id).maybeSingle(),
+        client.from("system_settings").select("value").eq("key", "offline_cache_hours").maybeSingle(),
+      ]);
+      if (branchSettingsError || offlineSettingError) return jsonError("Offline playback authorization could not be refreshed.", 500);
+      const offlineHours = Math.min(168, Math.max(1, Number(branchSettings?.offline_cache_hours ?? offlineSetting?.value) || 24));
+      const offlineValidUntil = new Date(Math.min(Date.now() + offlineHours * 60 * 60 * 1000, Date.parse(subscription.expires_at))).toISOString();
+      return NextResponse.json({ synced: acceptedEventIds.length, acceptedEventIds, rejectedEvents, offlineValidUntil });
     }
     const config = await playerConfiguration(client, device as PlayerContext, branch as BranchContext, business as BusinessContext, subscription.id, subscription.expires_at);
     return NextResponse.json(config);

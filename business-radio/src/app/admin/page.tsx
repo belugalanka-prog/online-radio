@@ -1,9 +1,10 @@
 import { redirect } from "next/navigation";
 import { Admin } from "@/components/admin-dashboard";
-import { createSupabaseServerClient, isSupabaseServerConfigured } from "@/lib/supabase/server";
+import { SetupRequired } from "@/components/setup-required";
+import { createSupabaseServerClient, isBusinessRadioConfigured } from "@/lib/supabase/server";
 
 export default async function AdminPage() {
-  if (!isSupabaseServerConfigured()) return <Admin />;
+  if (!isBusinessRadioConfigured()) return <SetupRequired area="admin" />;
   const supabase = await createSupabaseServerClient();
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect("/login?next=/admin");

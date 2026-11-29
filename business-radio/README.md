@@ -16,7 +16,7 @@ npm run dev
 
 Run `npm run build` to check the production build. GitHub Actions runs this check on pushes and pull requests to `main`.
 
-Open `/admin`, `/business`, or `/player/demo-device`. Create a sign-in at `/register`; an administrator can then connect that email to a business account. Without Supabase configuration, the app shows a local preview. Preview accounts, actions, and browser audio are not shared production data.
+With Supabase configured, `/admin` and `/business` require a signed-in account and live database access. Without configuration, those routes show a setup page instead of fake records. `/player/demo-device` is a clearly labeled, non-persistent preview.
 
 ## Configure Supabase
 
@@ -33,6 +33,7 @@ Apply the migrations in order to a new Supabase project:
 1. `supabase/migrations/202611290001_initial_schema.sql`
 2. `supabase/migrations/202611290002_audio_storage.sql`
 3. `supabase/migrations/202611290003_campaigns_announcements_reports.sql`
+4. `supabase/migrations/202611290004_security_sync_retention.sql`
 
 Register the first administrator account, then promote it through the trusted Supabase SQL editor:
 
@@ -44,7 +45,9 @@ where id = (select id from auth.users where email = 'admin@example.com');
 
 Business owners must register before an administrator can create their business. Create the business using the owner's sign-in email, then add branches. Pair a player to an active branch from Admin → Devices and enter its one-time credential at `/player/[deviceId]`. Only a SHA-256 hash is stored in the database.
 
-The migrations create private storage buckets for central music, ad/announcement audio and payment receipts. Configure Supabase Auth email delivery and production storage limits before inviting customers.
+The migrations create private storage buckets for central music, ad/announcement audio and payment receipts. Migration 004 also installs the `pg_cron` retention job for heartbeat history. Configure Supabase Auth email delivery and production storage limits before inviting customers.
+
+For GitHub and Vercel setup, follow [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Web features implemented
 
@@ -70,4 +73,4 @@ The migrations create private storage buckets for central music, ad/announcement
 
 ## Before commercial launch
 
-This workspace has not been connected to a Supabase project or deployed. The migrations have not been applied to a live database. Configure the environment values, apply the migrations, and review Supabase Auth/storage settings. Security, authorization, scheduling, offline expiry, browser audio compatibility, load, backups and recovery still need a live end-to-end review. The production build passed locally; there is not yet a separate unit or end-to-end test suite.
+This workspace is not connected to the live Supabase project behind the existing Vercel URL. The migrations have not been applied to that database from this workspace. Configure the Vercel environment values, apply all four migrations, then complete the deployment checks in [DEPLOYMENT.md](DEPLOYMENT.md). The production build passes; live database actions and the payment approval flow still need to be exercised against the configured Supabase project. The app continues to use Supabase Storage; Cloudflare R2 is not wired into this release.

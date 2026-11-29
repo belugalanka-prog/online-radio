@@ -4,13 +4,23 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, SyntheticEvent } from "react";
-import { AudioLines, Check, ChevronDown, CircleHelp, Clock3, Info, MoreHorizontal, Music2, Pause, Play, Radio, Repeat2, Shuffle, SkipBack, SkipForward, Wifi, WifiOff, Volume2, VolumeX } from "lucide-react";
-import { CachedAudioAsset, cacheAudioBlob, completeLocalPlaybackEvent, deleteCachedAudioAsset, extendCachedAudioValidity, failLocalPlaybackEvent, getCachedAudioAssets, getLocalPlaybackEvents, markLocalPlaybackEventsSynced, recordMissedAnnouncement, refreshCachedAudioMetadata, skipLocalPlaybackEvent, startLocalPlaybackEvent } from "@/lib/audio-cache";
+import { AudioLines, Check, ChevronDown, CircleHelp, Clock3, Info, Music2, Pause, Play, Radio, Repeat2, Shuffle, SkipBack, SkipForward, Volume2, VolumeX, Wifi, WifiOff } from "lucide-react";
+import { CachedAudioAsset, CachedPlaybackEvent, cacheAudioBlob, completeLocalPlaybackEvent, deleteCachedAudioAsset, extendCachedAudioValidity, failLocalPlaybackEvent, getCachedAudioAssets, getLocalPlaybackEvents, markLocalPlaybackEventsRejected, markLocalPlaybackEventsSynced, recordMissedAnnouncement, refreshCachedAudioMetadata, skipLocalPlaybackEvent, startLocalPlaybackEvent } from "@/lib/audio-cache";
 import { isSupabaseConfigured } from "@/lib/supabase/client";
 
 type RemoteAudio = { id: string; cacheId: string; title: string; artist: string; mimeType: string | null; checksum: string | null; durationSeconds: number | null; sizeBytes: number; signedUrl: string | null; assetKind: "music" | "advertisement" | "announcement"; eventAudioId?: string; campaignId?: string; announcementScheduleId?: string; priority?: number; dailyPlayLimit?: number | null; playsToday?: number; startsAt?: string | null; endsAt?: string | null; schedule?: CachedAudioAsset["schedule"] };
 type RemoteAnnouncement = { id: string; title: string; kind: "hourly" | "special" | "emergency"; language: string; voice: string; timezone: string; scheduleType: string; scheduleConfig: Record<string, unknown>; priority: number; interruptPlayback: boolean; startsAt: string | null; endsAt: string | null; cacheId: string | null };
-type QueuedOverlay = { key: string; title: string; kind: "advertisement" | "announcement"; cacheId: string | null; campaignId?: string; scheduleId?: string; language?: string; voice?: string; timezone?: string; startsAt?: string | null; endsAt?: string | null; interrupt: boolean; priority: number };
+type QueuedOverlay = { key: string; title: string; kind: "advertisement" | "announcement"; cacheId: string | null; campaignId?: string; scheduleId?: string; language?: string; voice?: string; timezone?: string; startsAt?: string | null; endsAt?: string | null; dedupeKey?: string; interrupt: boolean; priority: number };
+
+function safeStorageGet(key: string) {
+  try { return typeof window === "undefined" ? null : window.localStorage.getItem(key); } catch { return null; }
+}
+function safeStorageSet(key: string, value: string) {
+  try { if (typeof window === "undefined") return false; window.localStorage.setItem(key, value); return true; } catch { return false; }
+}
+function safeStorageRemove(key: string) {
+  try { if (typeof window !== "undefined") window.localStorage.removeItem(key); } catch { /* Storage can be blocked or full. */ }
+}
 
 async function hydrateRemoteAudio(row: RemoteAudio, validUntil: string | undefined, cached: CachedAudioAsset[] = []) {
   if (!row.signedUrl || !row.checksum || !row.mimeType) return null;
@@ -63,6 +73,7 @@ export default function AudioPlayer() {
   const [playing, setPlaying] = useState(false);
   const [trackIndex, setTrackIndex] = useState(0);
   const [online, setOnline] = useState(true);
+  const [showFullQueue, setShowFullQueue] = useState(false);
   const [volume, setVolume] = useState(72);
   const [seconds, setSeconds] = useState(0);
   const [pending, setPending] = useState(false);
@@ -73,9 +84,9 @@ export default function AudioPlayer() {
   const [announcementSchedules, setAnnouncementSchedules] = useState<RemoteAnnouncement[]>([]);
   const [currentOverlay, setCurrentOverlay] = useState<QueuedOverlay | null>(null);
   const [overlayPlaying, setOverlayPlaying] = useState(false);
-  const [businessLabel, setBusinessLabel] = useState("Cinnamon & Co.");
-  const [branchLabel, setBranchLabel] = useState("Colombo 01");
-  const [activePlaylistName, setActivePlaylistName] = useState("Sunday mornings");
+  const [businessLabel, setBusinessLabel] = useState("Business Radio preview");
+  const [branchLabel, setBranchLabel] = useState("No branch connected");
+  const [activePlaylistName, setActivePlaylistName] = useState("No playlist assigned");
   const [branchTimezone, setBranchTimezone] = useState("Asia/Colombo");
   const [announcementBehavior, setAnnouncementBehavior] = useState<"song_boundary"|"interrupt">("song_boundary");
   const [shuffleEnabled, setShuffleEnabled] = useState(false);
@@ -88,6 +99,8 @@ export default function AudioPlayer() {
   const [credentialError, setCredentialError] = useState("");
   const [credentialEpoch, setCredentialEpoch] = useState(0);
   const [savedEventCount, setSavedEventCount] = useState(0);
+  const [rejectedEvents, setRejectedEvents] = useState<CachedPlaybackEvent[]>([]);
+  const [showSyncIssues, setShowSyncIssues] = useState(false);
   const audioRef = useRef<HTMLAudioElement>(null);
   const overlayAudioRef = useRef<HTMLAudioElement>(null);
   const speechUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
@@ -98,6 +111,8 @@ export default function AudioPlayer() {
   const currentOverlayEventRef = useRef<string | null>(null);
   const currentOverlayRef = useRef(currentOverlay);
   currentOverlayRef.current = currentOverlay;
+  const currentTrackIdRef = useRef<string | null>(null);
+  const scheduledOverlayKeysRef = useRef(new Set<string>());
   const playbackEventRef = useRef<string | null>(null);
   const eventTrackRef = useRef<string | null>(null);
   const trackOutcomeRef = useRef<Record<string, "completed" | "skipped" | "failed">>({});
@@ -110,25 +125,33 @@ export default function AudioPlayer() {
   const advertisementsRef = useRef(advertisements);
   advertisementsRef.current = advertisements;
   const localTrack = audioAssets.length ? audioAssets[trackIndex % audioAssets.length] : null;
+  currentTrackIdRef.current = localTrack?.eventAudioId || localTrack?.id || null;
   const sampleTrack = demoTracks[trackIndex % demoTracks.length];
+  const noLiveTrack = isSupabaseConfigured() && deviceId !== "demo-device" && !localTrack;
   const track = localTrack ? {
     title: localTrack.title,
     artist: localTrack.artist,
     album: localTrack.fileName,
     duration: localTrack.durationSeconds == null ? "—" : formatTime(localTrack.durationSeconds),
-  } : sampleTrack;
+  } : noLiveTrack ? { title: "No music assigned", artist: "Ask your administrator to assign a playlist.", album: "Playback is paused", duration: "0:00" } : sampleTrack;
   const displayedTrack = currentOverlay ? { title: currentOverlay.title, artist: currentOverlay.kind === "advertisement" ? "Sponsored audio" : "Business Radio announcement", album: currentOverlay.kind === "advertisement" ? "Central advertising campaign" : "Scheduled announcement" } : track;
-  const duration = localTrack?.durationSeconds ?? durationOf(sampleTrack.duration);
+  const duration = localTrack?.durationSeconds ?? (noLiveTrack ? 0 : durationOf(sampleTrack.duration));
+  const refreshPlaybackRecords = useCallback(async () => {
+    const events = await getLocalPlaybackEvents().catch(() => []);
+    const localEvents = events.filter(event => event.deviceId === (deviceId || "demo-device"));
+    setSavedEventCount(localEvents.filter(event => !event.syncedAt && !event.syncError).length);
+    setRejectedEvents(localEvents.filter(event => Boolean(event.syncError)));
+  }, [deviceId]);
 
   useEffect(() => {
-    void getLocalPlaybackEvents().then(events => setSavedEventCount(events.length)).catch(() => {});
+    void refreshPlaybackRecords();
     const onOnline = () => setOnline(true);
     const onOffline = () => setOnline(false);
     setOnline(navigator.onLine);
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     return () => { window.removeEventListener("online", onOnline); window.removeEventListener("offline", onOffline); };
-  }, []);
+  }, [refreshPlaybackRecords]);
   useEffect(() => {
     let current = true;
     const cachedPlaylistKey = `business-radio-playlist:${deviceId || "demo-device"}`;
@@ -142,21 +165,21 @@ export default function AudioPlayer() {
       if (paired) void Promise.all(cached.filter(asset => asset.id.startsWith(`${deviceId}:`) && !allowedCached.some(valid => valid.id === asset.id)).map(asset => deleteCachedAudioAsset(asset.id).catch(() => {})));
       const restoreCachedPlaylist = () => {
         try {
-          const ids = JSON.parse(window.localStorage.getItem(cachedPlaylistKey) || "[]") as string[];
+          const ids = JSON.parse(safeStorageGet(cachedPlaylistKey) || "[]") as string[];
           const music = allowedCached.filter(asset => !asset.assetKind || asset.assetKind === "music");
           const byId = new Map(music.map(asset => [asset.id, asset]));
           const ordered = ids.map(id => byId.get(id)).filter((asset): asset is CachedAudioAsset => Boolean(asset));
           if (current) {
             setAudioAssets(ordered.length ? ordered : music);
             setAdvertisements(allowedCached.filter(asset => asset.assetKind === "advertisement"));
-            setAnnouncementSchedules(JSON.parse(window.localStorage.getItem(cachedScheduleKey) || "[]") as RemoteAnnouncement[]);
-            const savedConfig = JSON.parse(window.localStorage.getItem(cachedPlayerConfigKey) || "null") as { business?: string; branch?: string; timezone?: string; playlist?: string | null; volume?: number; announcementBehavior?: string; shuffleEnabled?: boolean; repeatMode?: string; crossfadeSeconds?: number; heartbeatIntervalSeconds?: number } | null;
+            setAnnouncementSchedules(JSON.parse(safeStorageGet(cachedScheduleKey) || "[]") as RemoteAnnouncement[]);
+            const savedConfig = JSON.parse(safeStorageGet(cachedPlayerConfigKey) || "null") as { business?: string; branch?: string; timezone?: string; playlist?: string | null; volume?: number; announcementBehavior?: string; shuffleEnabled?: boolean; repeatMode?: string; crossfadeSeconds?: number; heartbeatIntervalSeconds?: number } | null;
           if(savedConfig){setBusinessLabel(savedConfig.business||"Business Radio");setBranchLabel(savedConfig.branch||"Branch");setBranchTimezone(savedConfig.timezone||"Asia/Colombo");setActivePlaylistName(savedConfig.playlist||"No playlist assigned");if(!volumeTouchedRef.current)setVolume(savedConfig.volume??70);setAnnouncementBehavior(savedConfig.announcementBehavior==="interrupt"?"interrupt":"song_boundary");if(!shuffleTouchedRef.current)setShuffleEnabled(Boolean(savedConfig.shuffleEnabled));if(!repeatTouchedRef.current)setRepeatMode(savedConfig.repeatMode==="playlist"||savedConfig.repeatMode==="track"?savedConfig.repeatMode:"off");setCrossfadeSeconds(Math.max(0,Number(savedConfig.crossfadeSeconds)||0));setHeartbeatIntervalSeconds(Math.min(600,Math.max(15,Number(savedConfig.heartbeatIntervalSeconds)||60)));}
           }
         } catch { if (current) setAudioAssets(allowedCached.filter(asset => !asset.assetKind || asset.assetKind === "music")); }
       };
       if (!paired) { if (current) { setAudioAssets(cached.filter(asset => !asset.assetKind || asset.assetKind === "music")); setAdvertisements([]); } return; }
-      const credential = window.localStorage.getItem(`business-radio-device-token:${deviceId}`);
+      const credential = safeStorageGet(`business-radio-device-token:${deviceId}`);
       if (!credential) {
         restoreCachedPlaylist();
         if (navigator.onLine && current) { setCredentialRequired(true); setCredentialError("Enter this player's pairing credential to connect it."); }
@@ -176,7 +199,7 @@ export default function AudioPlayer() {
           if (!repeatTouchedRef.current) setRepeatMode(config.repeatMode === "playlist" || config.repeatMode === "track" ? config.repeatMode : "off");
           setCrossfadeSeconds(Math.max(0, Number(config.crossfadeSeconds) || 0));
           setHeartbeatIntervalSeconds(Math.min(600, Math.max(15, Number(config.heartbeatIntervalSeconds) || 60)));
-          window.localStorage.setItem(cachedPlayerConfigKey,JSON.stringify({business:config.business,branch:config.branch,timezone:config.timezone,playlist:config.playlist,volume:config.volume,announcementBehavior:config.announcementBehavior,shuffleEnabled:config.shuffleEnabled,repeatMode:config.repeatMode,crossfadeSeconds:config.crossfadeSeconds,heartbeatIntervalSeconds:config.heartbeatIntervalSeconds}));
+          safeStorageSet(cachedPlayerConfigKey,JSON.stringify({business:config.business,branch:config.branch,timezone:config.timezone,playlist:config.playlist,volume:config.volume,announcementBehavior:config.announcementBehavior,shuffleEnabled:config.shuffleEnabled,repeatMode:config.repeatMode,crossfadeSeconds:config.crossfadeSeconds,heartbeatIntervalSeconds:config.heartbeatIntervalSeconds}));
         }
         const remoteMusic: RemoteAudio[] = (config.tracks ?? []).map(row => ({ ...row, cacheId: `${deviceId}:music:${row.id}`, eventAudioId: row.id, assetKind: "music" }));
         const remoteAds: RemoteAudio[] = (config.advertisements ?? []).map(row => ({ ...row, cacheId: `${deviceId}:advertisement:${row.campaignId}`, assetKind: "advertisement" }));
@@ -194,7 +217,7 @@ export default function AudioPlayer() {
         if (shouldShuffle && ordered.length > 1) {
           const byId = new Map(ordered.map(asset => [asset.id, asset]));
           let savedIds: string[] = [];
-          try { savedIds = JSON.parse(window.localStorage.getItem(cachedPlaylistKey) || "[]") as string[]; } catch { /* Make a new shuffled order below. */ }
+          try { savedIds = JSON.parse(safeStorageGet(cachedPlaylistKey) || "[]") as string[]; } catch { /* Make a new shuffled order below. */ }
           if (savedIds.length === ordered.length && savedIds.every(id => byId.has(id))) ordered = savedIds.map(id => byId.get(id)!);
           else {
             ordered = [...ordered];
@@ -212,9 +235,9 @@ export default function AudioPlayer() {
           const cacheBySchedule = new Map(announcementCache.map(asset => [asset.announcementScheduleId, asset.id]));
           const schedules = remoteAnnouncements.map(row => ({ ...row, cacheId: row.cacheId ? cacheBySchedule.get(row.id) || null : null }));
           setAnnouncementSchedules(schedules);
-          window.localStorage.setItem(cachedPlaylistKey, JSON.stringify(ordered.map(asset => asset.id)));
-          window.localStorage.setItem(cachedAnnouncementKey, JSON.stringify(announcementCache.map(asset => asset.id)));
-          window.localStorage.setItem(cachedScheduleKey, JSON.stringify(schedules));
+          safeStorageSet(cachedPlaylistKey, JSON.stringify(ordered.map(asset => asset.id)));
+          safeStorageSet(cachedAnnouncementKey, JSON.stringify(announcementCache.map(asset => asset.id)));
+          safeStorageSet(cachedScheduleKey, JSON.stringify(schedules));
         }
       } catch (error) {
         if (current) { restoreCachedPlaylist(); setCredentialError(error instanceof Error ? error.message : "Could not connect to the player service."); }
@@ -222,7 +245,7 @@ export default function AudioPlayer() {
     };
     void load();
     return () => { current = false; };
-  }, [deviceId, credentialEpoch, shuffleEnabled]);
+  }, [deviceId, credentialEpoch]);
   useEffect(() => {
     if (!isSupabaseConfigured() || !deviceId || deviceId === "demo-device") return;
     const timer = window.setInterval(() => {
@@ -239,6 +262,7 @@ export default function AudioPlayer() {
         const expiredByAuthorization = Boolean(currentOverlay.cacheId && (!cachedAudio || (isSupabaseConfigured() && (!cachedAudio.validUntil || Date.parse(cachedAudio.validUntil) <= Date.now()))));
         if (!expiredBySchedule && !expiredByAuthorization) return;
         if (currentOverlayEventRef.current) void failLocalPlaybackEvent(currentOverlayEventRef.current).catch(() => {});
+        if (currentOverlay.dedupeKey) { scheduledOverlayKeysRef.current.delete(currentOverlay.dedupeKey); safeStorageRemove(currentOverlay.dedupeKey); }
         currentOverlayEventRef.current = null;
         const next = pendingOverlaysRef.current.sort((a, b) => b.priority - a.priority)[0];
         if (next) { pendingOverlaysRef.current = pendingOverlaysRef.current.filter(item => item.key !== next.key); setCurrentOverlay(next); }
@@ -250,27 +274,36 @@ export default function AudioPlayer() {
   }, [deviceId, currentOverlay]);
   useEffect(() => {
     if (!isSupabaseConfigured() || !deviceId || deviceId === "demo-device" || !online || !navigator.onLine) return;
-    const timer = window.setInterval(() => setCredentialEpoch(value => value + 1), heartbeatIntervalSeconds * 1000);
+    const timer = window.setInterval(() => setCredentialEpoch(value => value + 1), 15 * 60 * 1000);
     return () => window.clearInterval(timer);
-  }, [deviceId, online, heartbeatIntervalSeconds]);
+  }, [deviceId, online]);
   useEffect(() => {
     if (!isSupabaseConfigured() || !deviceId || deviceId === "demo-device" || !online || !navigator.onLine) return;
-    const credential = window.localStorage.getItem(`business-radio-device-token:${deviceId}`);
+    const credential = safeStorageGet(`business-radio-device-token:${deviceId}`);
     if (!credential) return;
     let current = true;
     const syncEvents = async () => {
-      const events = (await getLocalPlaybackEvents().catch(() => [])).filter(event => event.deviceId === deviceId && !event.syncedAt && event.status !== "started");
+      const events = (await getLocalPlaybackEvents().catch(() => [])).filter(event => event.deviceId === deviceId && !event.syncedAt && !event.syncError && event.status !== "started");
       if (!current) return;
       try {
         const cacheAssets = (await getCachedAudioAssets()).filter(asset => asset.id.startsWith(`${deviceId}:`));
-        const response = await fetch(`/api/player/${encodeURIComponent(deviceId)}/session`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential, action: "sync", events, currentTrackId: localTrack?.eventAudioId || localTrack?.id || null, cacheBytes: cacheAssets.reduce((sum, asset) => sum + asset.size, 0) }) });
-        if (response.status === 401 || response.status === 403) {
-          const result = await response.json() as { error?: string };
-          if (current) { setAudioAssets([]); setAdvertisements([]); setPlaying(false); setCredentialError(result.error || "Device authorization expired."); setCredentialRequired(true); }
-          return;
+        let offlineValidUntil: string | undefined;
+        for (let offset = 0; offset < events.length; offset += 100) {
+          const batch = events.slice(offset, offset + 100);
+          const response = await fetch(`/api/player/${encodeURIComponent(deviceId)}/session`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential, action: "sync", events: batch, currentTrackId: currentTrackIdRef.current, cacheBytes: cacheAssets.reduce((sum, asset) => sum + asset.size, 0) }) });
+          if (response.status === 401 || response.status === 403) {
+            const result = await response.json() as { error?: string };
+            if (current) { setAudioAssets([]); setAdvertisements([]); setPlaying(false); setCredentialError(result.error || "Device authorization expired."); setCredentialRequired(true); }
+            return;
+          }
+          if (!response.ok) return;
+          const syncResult = await response.json() as { acceptedEventIds?: string[]; rejectedEvents?: Array<{ clientEventId: string; reason: string }>; offlineValidUntil?: string };
+          if (syncResult.acceptedEventIds?.length) await markLocalPlaybackEventsSynced(syncResult.acceptedEventIds);
+          if (syncResult.rejectedEvents?.length) await markLocalPlaybackEventsRejected(syncResult.rejectedEvents);
+          offlineValidUntil = syncResult.offlineValidUntil || offlineValidUntil;
         }
-        if (!response.ok) return;
-        const syncResult = await response.json() as { offlineValidUntil?: string };
+        if (!events.length) return;
+        const syncResult = { offlineValidUntil };
         if (syncResult.offlineValidUntil) {
           const cachedForDevice = (await getCachedAudioAssets()).filter(asset => asset.id.startsWith(`${deviceId}:`));
           if (cachedForDevice.some(asset => asset.validUntil !== syncResult.offlineValidUntil)) {
@@ -286,37 +319,36 @@ export default function AudioPlayer() {
             }
           }
         }
-        if (events.length) await markLocalPlaybackEventsSynced(events.map(event => event.clientEventId));
-        if (current) setSavedEventCount((await getLocalPlaybackEvents()).filter(event => event.deviceId === deviceId && !event.syncedAt).length);
+        if (current) await refreshPlaybackRecords();
       } catch { /* Retry queued events on the next interval. */ }
     };
     void syncEvents();
     const timer = window.setInterval(() => void syncEvents(), heartbeatIntervalSeconds * 1000);
     return () => { current = false; window.clearInterval(timer); };
-  }, [deviceId, online, localTrack?.id, heartbeatIntervalSeconds]);
+  }, [deviceId, online, credentialEpoch, heartbeatIntervalSeconds, refreshPlaybackRecords]);
   useEffect(() => { hourlyPendingRef.current = hourlyPending; }, [hourlyPending]);
 
   const advanceTrack = useCallback((completed = false, repeatCurrent = false) => {
     if (localTrack?.id) trackOutcomeRef.current[localTrack.id] = completed ? "completed" : "skipped";
-    if (playbackEventRef.current) void (completed ? completeLocalPlaybackEvent(playbackEventRef.current) : skipLocalPlaybackEvent(playbackEventRef.current)).then(() => getLocalPlaybackEvents().then(events => setSavedEventCount(events.length))).catch(() => {});
+    if (playbackEventRef.current) void (completed ? completeLocalPlaybackEvent(playbackEventRef.current) : skipLocalPlaybackEvent(playbackEventRef.current)).then(refreshPlaybackRecords).catch(() => {});
     playbackEventRef.current = null;
     eventTrackRef.current = null;
     if (completed) {
       songCountRef.current += 1;
-      try { window.localStorage.setItem(`business-radio-song-count:${deviceId || "demo-device"}`, String(songCountRef.current)); } catch { /* Playback continues if local settings are unavailable. */ }
+      safeStorageSet(`business-radio-song-count:${deviceId || "demo-device"}`, String(songCountRef.current));
     }
     const length = Math.max(1, audioAssets.length || demoTracks.length);
     if (repeatCurrent) setPlaybackIteration(value => value + 1);
     else if (completed && repeatMode === "off" && trackIndex + 1 >= length) setPlaying(false);
     else setTrackIndex(index => (index + 1) % length);
     setSeconds(0);
-  }, [audioAssets.length, deviceId, localTrack?.id, repeatMode, trackIndex]);
+  }, [audioAssets.length, deviceId, localTrack?.id, repeatMode, trackIndex, refreshPlaybackRecords]);
 
   const failTrack = useCallback(() => {
     const failedTrackId = localTrack?.id;
     if (!failedTrackId) return;
     trackOutcomeRef.current[failedTrackId] = "failed";
-    if (playbackEventRef.current) void failLocalPlaybackEvent(playbackEventRef.current).then(() => getLocalPlaybackEvents().then(events => setSavedEventCount(events.length))).catch(() => {});
+    if (playbackEventRef.current) void failLocalPlaybackEvent(playbackEventRef.current).then(refreshPlaybackRecords).catch(() => {});
     playbackEventRef.current = null;
     eventTrackRef.current = null;
     const remaining = audioAssetsRef.current.filter(asset => asset.id !== failedTrackId);
@@ -327,7 +359,7 @@ export default function AudioPlayer() {
     setTrackIndex(index => remaining.length ? index % remaining.length : 0);
     setSeconds(0);
     if (!remaining.length) setPlaying(false);
-  }, [localTrack?.id]);
+  }, [localTrack?.id, refreshPlaybackRecords]);
 
   useEffect(() => {
     if (!playing || !localTrack || eventTrackRef.current === localTrack.id) return;
@@ -348,10 +380,10 @@ export default function AudioPlayer() {
         else if (outcome === "failed") void failLocalPlaybackEvent(eventId);
         else void skipLocalPlaybackEvent(eventId);
       }
-      else { playbackEventRef.current = eventId; void getLocalPlaybackEvents().then(events => setSavedEventCount(events.length)); }
+    else { playbackEventRef.current = eventId; void refreshPlaybackRecords(); }
     }).catch(() => {});
     return () => { outcomeAtCleanup = trackOutcomeRef.current[localTrack.id]; cancelled = true; };
-  }, [playing, localTrack?.id, playbackIteration, online, deviceId]);
+  }, [playing, localTrack?.id, playbackIteration, online, deviceId, refreshPlaybackRecords]);
 
   const finishTrack = useCallback(() => {
     const queued = pendingOverlaysRef.current.sort((a, b) => b.priority - a.priority)[0];
@@ -386,16 +418,21 @@ export default function AudioPlayer() {
     const finish = async (success: boolean) => {
       if (completed || cancelled) return; completed = true;
       if (eventId) { if (success) await completeLocalPlaybackEvent(eventId).catch(()=>{}); else await failLocalPlaybackEvent(eventId).catch(()=>{}); }
+        if (currentOverlay.dedupeKey) {
+          scheduledOverlayKeysRef.current.delete(currentOverlay.dedupeKey);
+          if (success) safeStorageSet(currentOverlay.dedupeKey, "1");
+          else safeStorageRemove(currentOverlay.dedupeKey);
+        }
       speechUtteranceRef.current=null;
       if (currentOverlay.kind === "advertisement" && currentOverlay.campaignId && success) {
-        try { const date = new Intl.DateTimeFormat("en-CA",{timeZone:branchTimezone,year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date()); const key=`business-radio-ad-local:${deviceId}:${currentOverlay.campaignId}:${date}`; window.localStorage.setItem(key,String(Number(window.localStorage.getItem(key)||"0")+1)); window.localStorage.setItem(`business-radio-last-ad:${deviceId}`,currentOverlay.campaignId); } catch { /* Local campaign counters are best effort offline. */ }
+        const date = new Intl.DateTimeFormat("en-CA",{timeZone:branchTimezone,year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date()); const key=`business-radio-ad-local:${deviceId}:${currentOverlay.campaignId}:${date}`; safeStorageSet(key,String(Number(safeStorageGet(key)||"0")+1)); safeStorageSet(`business-radio-last-ad:${deviceId}`,currentOverlay.campaignId);
       }
       if (cancelled) return;
       setOverlayPlaying(false); currentOverlayEventRef.current=null;
       const next=pendingOverlaysRef.current.sort((a,b)=>b.priority-a.priority)[0];
       if(next){pendingOverlaysRef.current=pendingOverlaysRef.current.filter(item=>item.key!==next.key);setCurrentOverlay(next);}
       else { setCurrentOverlay(null); setPlaying(true); }
-      void getLocalPlaybackEvents().then(events=>setSavedEventCount(events.filter(event=>event.deviceId===(deviceId||"demo-device")&&!event.syncedAt).length));
+      void refreshPlaybackRecords();
     };
     void (async()=>{
       let cached: CachedAudioAsset | undefined;
@@ -415,7 +452,7 @@ export default function AudioPlayer() {
       await finish(false);
     })();
     return()=>{cancelled=true;if(eventId&&!completed)void skipLocalPlaybackEvent(eventId).catch(()=>{});audio.pause();audio.removeAttribute("src");audio.onended=null;audio.onerror=null;if(objectUrl)URL.revokeObjectURL(objectUrl);if(typeof window!=="undefined"&&"speechSynthesis" in window)window.speechSynthesis.cancel();};
-  },[currentOverlay,deviceId,branchTimezone]);
+  },[currentOverlay,deviceId,branchTimezone,refreshPlaybackRecords]);
 
   useEffect(()=>{const audio=overlayAudioRef.current;if(!audio)return;audio.volume=volume/100;if(speechUtteranceRef.current)speechUtteranceRef.current.volume=volume/100;if(currentOverlay){if(overlayPlaying)void audio.play().catch(()=>{});else audio.pause();if(typeof window!=="undefined"&&"speechSynthesis" in window){if(overlayPlaying)window.speechSynthesis.resume();else window.speechSynthesis.pause();}}},[overlayPlaying,volume,currentOverlay?.key]);
 
@@ -424,7 +461,7 @@ export default function AudioPlayer() {
     updateClock();
     const clockTimer = window.setInterval(updateClock, 15000);
     const songCountKey = `business-radio-song-count:${deviceId || "demo-device"}`;
-    if (!songCountRef.current) songCountRef.current = Number(window.localStorage.getItem(songCountKey) || "0");
+    if (!songCountRef.current) songCountRef.current = Number(safeStorageGet(songCountKey) || "0");
     const scheduleTimer = window.setInterval(() => { void (async () => {
       const now = new Date();
       const parts = new Intl.DateTimeFormat("en-CA", { timeZone: branchTimezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hour12: false }).formatToParts(now);
@@ -459,48 +496,58 @@ export default function AudioPlayer() {
         if ((item.startsAt && new Date(item.startsAt) > now) || (item.endsAt && new Date(item.endsAt) <= now)) continue;
         const slot = slotForAnnouncement(item); if (!slot) continue;
         const dedupeKey = `business-radio-announcement-slot:${deviceId}:${item.id}:${slot}`;
-        if (window.localStorage.getItem(dedupeKey)) continue;
-        window.localStorage.setItem(dedupeKey, "1");
+        if (safeStorageGet(dedupeKey) || scheduledOverlayKeysRef.current.has(dedupeKey)) continue;
+        scheduledOverlayKeysRef.current.add(dedupeKey);
         const canGenerateHourlySpeechOffline = item.kind === "hourly" && item.language === "en" && "speechSynthesis" in window;
         if ((!online || !navigator.onLine) && !item.cacheId && !canGenerateHourlySpeechOffline) {
           await recordMissedAnnouncement(deviceId || "demo-device", item.id, item.title).catch(() => {});
-          void getLocalPlaybackEvents().then(events => setSavedEventCount(events.filter(event => event.deviceId === (deviceId || "demo-device") && !event.syncedAt).length));
+          void refreshPlaybackRecords();
+          scheduledOverlayKeysRef.current.delete(dedupeKey);
+          safeStorageSet(dedupeKey, "1");
           continue;
         }
         if (item.kind !== "hourly" && !item.cacheId) {
           await recordMissedAnnouncement(deviceId || "demo-device", item.id, item.title).catch(() => {});
+          scheduledOverlayKeysRef.current.delete(dedupeKey);
+          safeStorageSet(dedupeKey, "1");
           continue;
         }
         if (item.kind === "hourly" && item.language !== "en" && !item.cacheId) {
           await recordMissedAnnouncement(deviceId || "demo-device", item.id, item.title).catch(() => {});
+          scheduledOverlayKeysRef.current.delete(dedupeKey);
+          safeStorageSet(dedupeKey, "1");
           continue;
         }
-      due.push({ key: `announcement:${item.id}:${slot}`, title: item.title, kind: "announcement", cacheId: item.cacheId, scheduleId: item.id, language: item.language === "en" ? "en-LK" : item.language, voice:item.voice, timezone:item.timezone, startsAt:item.startsAt, endsAt:item.endsAt, interrupt: item.interruptPlayback || announcementBehavior === "interrupt", priority: item.priority + (item.kind === "emergency" ? 1000 : item.kind === "special" ? 500 : 300) });
+      due.push({ key: `announcement:${item.id}:${slot}`, title: item.title, kind: "announcement", cacheId: item.cacheId, scheduleId: item.id, language: item.language === "en" ? "en-LK" : item.language, voice:item.voice, timezone:item.timezone, startsAt:item.startsAt, endsAt:item.endsAt, dedupeKey, interrupt: item.interruptPlayback || announcementBehavior === "interrupt", priority: item.priority + (item.kind === "emergency" ? 1000 : item.kind === "special" ? 500 : 300) });
       }
       const eligibleAds = advertisements.filter(asset => asset.campaignId && asset.validUntil && Date.parse(asset.validUntil) > Date.now() && (!asset.schedule?.weekdays || asset.schedule.weekdays.includes(weekday)) && withinWindow(asset.schedule?.operatingStart || null, asset.schedule?.operatingEnd || null));
-      const dueAds: CachedAudioAsset[] = [];
+      const dueAds: Array<{ asset: CachedAudioAsset; dedupeKey: string }> = [];
       for (const asset of eligibleAds) {
         const schedule = asset.schedule; if (!schedule) continue;
         if (asset.startsAt && Date.now() < Date.parse(asset.startsAt)) continue;
-        const localPlays = Number(window.localStorage.getItem(`business-radio-ad-local:${deviceId}:${asset.campaignId}:${dateKey}`) || "0");
+        const localPlays = Number(safeStorageGet(`business-radio-ad-local:${deviceId}:${asset.campaignId}:${dateKey}`) || "0");
         if (asset.dailyPlayLimit != null && (asset.playsToday || 0) + localPlays >= asset.dailyPlayLimit) continue;
         let slot: string | null = null;
         if (schedule.type === "after_songs") { const interval = Math.max(1, schedule.interval || 1); if (songCountRef.current > 0 && songCountRef.current % interval === 0) slot = `songs-${songCountRef.current}`; }
         else if (schedule.type === "after_minutes") {
           const interval = Math.max(1, schedule.interval || 1), timeKey = `business-radio-ad-last-time:${deviceId}:${asset.campaignId}`;
-          let last = lastAdTimeRef.current[asset.campaignId!] || Number(window.localStorage.getItem(timeKey) || "0");
-          if (!last) { last = Date.now(); lastAdTimeRef.current[asset.campaignId!] = last; window.localStorage.setItem(timeKey, String(last)); }
+          let last = lastAdTimeRef.current[asset.campaignId!] || Number(safeStorageGet(timeKey) || "0");
+          if (!last) { last = Date.now(); lastAdTimeRef.current[asset.campaignId!] = last; safeStorageSet(timeKey, String(last)); }
           else if (Date.now() - last >= interval * 60000) slot = `minutes-${dateKey}-${Math.floor(minutesNow / interval)}`;
         } else if (schedule.type === "fixed_time" && schedule.time?.slice(0, 5) === `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`) slot = `fixed-${minuteKey}`;
         if (!slot) continue;
         const dedupeKey = `business-radio-ad-slot:${deviceId}:${asset.campaignId}:${slot}`;
-        if (window.localStorage.getItem(dedupeKey)) continue;
-        window.localStorage.setItem(dedupeKey, "1"); dueAds.push(asset);
+        if (safeStorageGet(dedupeKey) || scheduledOverlayKeysRef.current.has(dedupeKey)) continue;
+        dueAds.push({ asset, dedupeKey });
       }
-      const lastCampaign = window.localStorage.getItem(`business-radio-last-ad:${deviceId}`);
-      const choices = dueAds.length > 1 ? dueAds.filter(asset => asset.campaignId !== lastCampaign) : dueAds;
-      choices.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-      if (choices[0]) due.push({ key: `advertisement:${choices[0].campaignId}:${minuteKey}`, title: choices[0].title, kind: "advertisement", cacheId: choices[0].id, campaignId: choices[0].campaignId, startsAt: choices[0].startsAt, endsAt: choices[0].endsAt, interrupt: false, priority: choices[0].priority || 50 });
+      const lastCampaign = safeStorageGet(`business-radio-last-ad:${deviceId}`);
+      const choices = dueAds.length > 1 ? dueAds.filter(item => item.asset.campaignId !== lastCampaign) : dueAds;
+      choices.sort((a, b) => (b.asset.priority || 0) - (a.asset.priority || 0));
+      if (choices[0]) {
+        const { asset: scheduled, dedupeKey } = choices[0];
+        scheduledOverlayKeysRef.current.add(dedupeKey);
+        due.push({ key: `advertisement:${scheduled.campaignId}:${minuteKey}`, title: scheduled.title, kind: "advertisement", cacheId: scheduled.id, campaignId: scheduled.campaignId, startsAt: scheduled.startsAt, endsAt: scheduled.endsAt, dedupeKey, interrupt: false, priority: scheduled.priority || 50 });
+      }
       if (due.length) {
         const immediate = due.filter(item => item.interrupt).sort((a, b) => b.priority - a.priority)[0];
         for (const item of due) if (item.key !== immediate?.key && !pendingOverlaysRef.current.some(existing => existing.key === item.key)) pendingOverlaysRef.current.push(item);
@@ -509,7 +556,7 @@ export default function AudioPlayer() {
       }
     })().catch(() => {}); }, 15000);
     return () => { window.clearInterval(clockTimer); window.clearInterval(scheduleTimer); };
-  }, [online, branchTimezone, announcementBehavior, deviceId, advertisements, announcementSchedules]);
+  }, [online, branchTimezone, announcementBehavior, deviceId, advertisements, announcementSchedules, refreshPlaybackRecords]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -566,7 +613,7 @@ export default function AudioPlayer() {
     audioAssetsRef.current = reordered;
     setAudioAssets(reordered);
     setTrackIndex(0);
-    try { window.localStorage.setItem(`business-radio-playlist:${deviceId || "demo-device"}`, JSON.stringify(reordered.map(asset => asset.id))); } catch { /* Shuffle remains active for this session. */ }
+    safeStorageSet(`business-radio-playlist:${deviceId || "demo-device"}`, JSON.stringify(reordered.map(asset => asset.id)));
   };
   const cycleRepeat = () => {
     repeatTouchedRef.current = true;
@@ -587,39 +634,42 @@ export default function AudioPlayer() {
     event.preventDefault();
     const token = credentialInput.trim().toLowerCase();
     if (!/^[a-f0-9]{64}$/.test(token)) { setCredentialError("Pairing credentials must contain 64 hexadecimal characters."); return; }
-    window.localStorage.setItem(`business-radio-device-token:${deviceId}`, token);
+    if (!safeStorageSet(`business-radio-device-token:${deviceId}`, token)) { setCredentialError("This browser could not save the pairing credential. Allow site storage and try again."); return; }
     setCredentialInput("");
     setCredentialError("");
     setCredentialRequired(false);
     setCredentialEpoch(value => value + 1);
   };
 
+  const queueItems = localTrack ? audioAssets.filter((_, index) => index !== trackIndex) : noLiveTrack ? [] : demoTracks.slice(1);
+
   return <main className="player-shell">
     <header className="player-topbar">
       <Link className="player-brand" href="/admin"><span className="brand-mark"><AudioLines size={19} /></span><span>business<span className="brand-light">radio</span></span></Link>
       <div className="player-location"><span className="location-live"><i />PLAYER LIVE</span><span className="player-location-name"><strong>{businessLabel}</strong><span>{branchLabel} <ChevronDown size={14} /></span></span></div>
-      <div className="player-top-actions"><button className="player-connect" onClick={() => setOnline(value => !value)}>{online ? <Wifi size={15} /> : <WifiOff size={15} />}{online ? "Connected" : "Offline mode"}</button><button className="player-help"><CircleHelp size={18} /><span>Help</span></button><Link href="/business" className="exit-player">Exit player</Link></div>
+      <div className="player-top-actions"><span className="player-connect" aria-live="polite">{online ? <Wifi size={15} /> : <WifiOff size={15} />}{online ? "Connected" : "Offline mode"}</span><a className="player-help" href="mailto:support@businessradio.lk"><CircleHelp size={18} /><span>Help</span></a><Link href="/business" className="exit-player">Exit player</Link></div>
     </header>
     <div className="player-main">
       <div className="player-context"><span>{branchLabel.toUpperCase()}</span><i>·</i><span>BUSINESS RADIO PLAYER</span><span className="context-clock"><Clock3 size={14} /> {clock}</span></div>
       <section className="now-playing">
         <div className="artwork-wrap"><div className="album-art"><div className="art-orb orb-one"/><div className="art-orb orb-two"/><div className="art-orb orb-three"/><div className="album-glow"/><span>{displayedTrack.title.split(" ").slice(0, 2).map((word, index) => <span key={`${word}-${index}`}>{word}<br/></span>)}</span><small>{displayedTrack.artist}</small></div><span className="artwork-eq"><i/><i/><i/><i/><i/></span></div>
         <div className="now-playing-content">
-          <div className="playing-status"><span><AudioLines size={15}/> {currentOverlay?.kind === "advertisement" ? "ADVERTISEMENT" : currentOverlay ? "ANNOUNCEMENT" : "NOW PLAYING"}</span><button aria-label="More options"><MoreHorizontal size={18}/></button></div>
+          <div className="playing-status"><span><AudioLines size={15}/> {currentOverlay?.kind === "advertisement" ? "ADVERTISEMENT" : currentOverlay ? "ANNOUNCEMENT" : "NOW PLAYING"}</span></div>
           <h1>{displayedTrack.title}</h1><p className="artist-name">{displayedTrack.artist}</p><p className="album-name">{currentOverlay ? displayedTrack.album : localTrack ? "Cached on this device" : track.album}</p>
           <div className="track-progress"><div className="track-time"><span>{formatTime(seconds)}</span><span>{track.duration}</span></div><div className="track-line"><i style={{ width: `${Math.min(100, duration ? seconds / duration * 100 : 0)}%` }}/></div></div>
-          <div className="player-controls"><button className="sub-control" aria-label="Previous" onClick={previous}><SkipBack size={19}/></button><button className="play-control" disabled={!currentOverlay&&isSupabaseConfigured()&&deviceId!=="demo-device"&&!localTrack} onClick={() => currentOverlay ? setOverlayPlaying(value=>!value) : setPlaying(value => !value)} aria-label={(currentOverlay?overlayPlaying:playing) ? "Pause" : "Play"}>{(currentOverlay?overlayPlaying:playing) ? <Pause size={21} fill="currentColor"/> : <Play size={21} fill="currentColor"/>}</button><button className="sub-control" aria-label="Next" onClick={next}><SkipForward size={19}/></button><span className="control-separator"/><button className="sub-control" onClick={toggleShuffle} aria-label={shuffleEnabled?"Turn shuffle off":"Turn shuffle on"} aria-pressed={shuffleEnabled} title={shuffleEnabled?"Shuffle on":"Shuffle off"} style={{color:shuffleEnabled?"#6e5bd8":undefined}}><Shuffle size={17}/></button><button className="sub-control" onClick={cycleRepeat} aria-label={`Repeat ${repeatMode}`} aria-pressed={repeatMode!=="off"} title={`Repeat: ${repeatMode}`} style={{color:repeatMode!=="off"?"#6e5bd8":undefined}}><Repeat2 size={18}/></button><div className="volume-control"><button aria-label="Toggle mute" onClick={() => {volumeTouchedRef.current=true;setVolume(value => value ? 0 : 72);}}>{volume ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button><input type="range" min="0" max="100" value={volume} onChange={event => {volumeTouchedRef.current=true;setVolume(Number(event.target.value));}}/><span>{volume}%</span></div></div>
-          <div className="playing-from"><span className="mini-cover"><Music2 size={17}/></span><span><small>PLAYING FROM PLAYLIST</small><strong>{activePlaylistName}</strong></span><button aria-label="Choose playlist"><ChevronDown size={15}/></button></div>
+          <div className="player-controls"><button className="sub-control" aria-label="Previous" disabled={noLiveTrack} onClick={previous}><SkipBack size={19}/></button><button className="play-control" disabled={!currentOverlay&&isSupabaseConfigured()&&deviceId!=="demo-device"&&!localTrack} onClick={() => currentOverlay ? setOverlayPlaying(value=>!value) : setPlaying(value => !value)} aria-label={(currentOverlay?overlayPlaying:playing) ? "Pause" : "Play"}>{(currentOverlay?overlayPlaying:playing) ? <Pause size={21} fill="currentColor"/> : <Play size={21} fill="currentColor"/>}</button><button className="sub-control" aria-label="Next" disabled={noLiveTrack} onClick={next}><SkipForward size={19}/></button><span className="control-separator"/><button className="sub-control" disabled={noLiveTrack} onClick={toggleShuffle} aria-label={shuffleEnabled?"Turn shuffle off":"Turn shuffle on"} aria-pressed={shuffleEnabled} title={shuffleEnabled?"Shuffle on":"Shuffle off"} style={{color:shuffleEnabled?"#6e5bd8":undefined}}><Shuffle size={17}/></button><button className="sub-control" disabled={noLiveTrack} onClick={cycleRepeat} aria-label={`Repeat ${repeatMode}`} aria-pressed={repeatMode!=="off"} title={`Repeat: ${repeatMode}`} style={{color:repeatMode!=="off"?"#6e5bd8":undefined}}><Repeat2 size={18}/></button><div className="volume-control"><button aria-label="Toggle mute" onClick={() => {volumeTouchedRef.current=true;setVolume(value => value ? 0 : 72);}}>{volume ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button><input type="range" min="0" max="100" value={volume} onChange={event => {volumeTouchedRef.current=true;setVolume(Number(event.target.value));}}/><span>{volume}%</span></div></div>
+          <div className="playing-from"><span className="mini-cover"><Music2 size={17}/></span><span><small>PLAYING FROM PLAYLIST</small><strong>{activePlaylistName}</strong></span></div>
         </div>
       </section>
       <section className="player-lower">
-        <div className="queue-panel"><div className="queue-header"><div><h2>Up next</h2><p>{activePlaylistName} <i>·</i> {localTrack ? audioAssets.length : 32} tracks</p></div><button>View playlist <ChevronDown size={14}/></button></div><div className="queue-list">{(localTrack ? audioAssets.filter((_, index) => index !== trackIndex) : demoTracks.slice(1)).slice(0, 4).map((item, index) => <div className={`queue-item ${index === 0 ? "next-track" : ""}`} key={"id" in item ? item.id : item.title}><span className="queue-number">{String(index + 1).padStart(2, "0")}</span><span className={`queue-art queue-color-${index % 3}`}><AudioLines size={16}/></span><span className="queue-detail"><strong>{item.title}</strong><small>{item.artist}</small></span><span className="queue-duration">{"durationSeconds" in item && item.durationSeconds ? formatTime(item.durationSeconds) : "duration" in item ? item.duration : "—"}</span><button aria-label="More"><MoreHorizontal size={17}/></button></div>)}</div></div>
-        <aside className="player-status-panel"><div className="status-heading"><span className="status-heading-icon"><Radio size={18}/></span><div><strong>Player status</strong><small>Everything sounds good</small></div><span className={`status-dot ${online ? "online" : "offline"}`}/></div><div className="status-divider"/><div className="status-fact"><span>Internet connection</span><strong className={online ? "text-green" : "text-amber"}><i/> {online ? "Connected" : "Offline playback"}</strong></div><div className="status-fact"><span>Audio cache</span><strong><Check size={14}/> {audioAssets.length ? `${audioAssets.length} files ready` : "No files cached"}</strong></div><div className="status-fact"><span>Playback records</span><strong>{savedEventCount} saved locally</strong></div><div className="status-fact"><span>Device ID</span><strong>{deviceId || "demo-device"}</strong></div><div className="status-divider"/><div className="announcement-box"><span className="announcement-icon"><Clock3 size={17}/></span><span><strong>Next hourly announcement</strong><small>At the next hour · plays after this song</small></span><Info size={15}/></div></aside>
+        <div className="queue-panel"><div className="queue-header"><div><h2>Up next</h2><p>{activePlaylistName} <i>·</i> {localTrack ? audioAssets.length : noLiveTrack ? 0 : demoTracks.length} tracks</p></div>{queueItems.length > 4 && <button type="button" onClick={() => setShowFullQueue(value => !value)}>{showFullQueue ? "Show less" : "View full queue"} <ChevronDown size={14}/></button>}</div><div className="queue-list">{(showFullQueue ? queueItems : queueItems.slice(0, 4)).map((item, index) => <div className={`queue-item ${index === 0 ? "next-track" : ""}`} key={"id" in item ? item.id : item.title}><span className="queue-number">{String(index + 1).padStart(2, "0")}</span><span className={`queue-art queue-color-${index % 3}`}><AudioLines size={16}/></span><span className="queue-detail"><strong>{item.title}</strong><small>{item.artist}</small></span><span className="queue-duration">{"durationSeconds" in item && item.durationSeconds ? formatTime(item.durationSeconds) : "duration" in item ? item.duration : "—"}</span></div>)}{!queueItems.length && <p className="queue-empty">No tracks are in the queue yet.</p>}</div></div>
+        <aside className="player-status-panel"><div className="status-heading"><span className="status-heading-icon"><Radio size={18}/></span><div><strong>Player status</strong><small>Everything sounds good</small></div><span className={`status-dot ${online ? "online" : "offline"}`}/></div><div className="status-divider"/><div className="status-fact"><span>Internet connection</span><strong className={online ? "text-green" : "text-amber"}><i/> {online ? "Connected" : "Offline playback"}</strong></div><div className="status-fact"><span>Audio cache</span><strong><Check size={14}/> {audioAssets.length ? `${audioAssets.length} files ready` : "No files cached"}</strong></div><div className="status-fact"><span>Playback records</span><strong>{savedEventCount} awaiting sync</strong>{rejectedEvents.length > 0 && <button className="sync-issues-link" onClick={() => setShowSyncIssues(true)}>{rejectedEvents.length} need review</button>}</div><div className="status-fact"><span>Device ID</span><strong>{deviceId || "demo-device"}</strong></div><div className="status-divider"/><div className="announcement-box"><span className="announcement-icon"><Clock3 size={17}/></span><span><strong>Next hourly announcement</strong><small>At the next hour · plays after this song</small></span><Info size={15}/></div></aside>
       </section>
-      <footer className="player-footer"><span><i className={`status-dot ${online ? "online" : "offline"}`}/> {localTrack ? "Authorized cached audio ready" : isSupabaseConfigured() && deviceId !== "demo-device" ? "No active playlist audio is available" : "Demo preview · upload audio in Music library"}</span><button onClick={() => { const next = !pending; setPending(next); hourlyPendingRef.current = next; setHourlyPending(next); }}>{pending ? <Check size={14}/> : <Clock3 size={14}/>} {pending ? "Announcement queued" : "Queue test announcement"}</button><span className="footer-device">{deviceId || "demo-device"} <i>·</i> Version 1.0.0</span></footer>
+      <footer className="player-footer"><span><i className={`status-dot ${online ? "online" : "offline"}`}/> {localTrack ? "Authorized cached audio ready" : noLiveTrack ? "No active playlist audio is available" : "Preview player · connect a branch device for live audio"}</span><button type="button" disabled={hourlyPending || Boolean(currentOverlay)} onClick={() => { if (!playing && !localTrack) { setCurrentOverlay({ key: `test-announcement:${Date.now()}`, title: "Test announcement", kind: "announcement", cacheId: null, language: "en-LK", interrupt: true, priority: 300 }); return; } hourlyPendingRef.current = true; setHourlyPending(true); setPending(true); }}>{hourlyPending ? <Check size={14}/> : <Clock3 size={14}/>} {hourlyPending ? "Announcement queued" : "Queue test announcement"}</button><span className="footer-device">{deviceId || "demo-device"} <i>·</i> Version 1.0.0</span></footer>
     </div>
     {(pending || hourlyPending) && <div className="player-toast"><Check size={16}/> {hourlyPending ? "Hourly announcement queued for the next song boundary." : "Test announcement will play after this song."}</div>}
-    {credentialRequired && <div className="review-backdrop"><form className="review-dialog payment-dialog" onSubmit={event => void connectDevice(event)}><span className="review-icon success"><Radio size={19}/></span><span className="eyebrow">DEVICE AUTHENTICATION</span><h2>Connect this player</h2><p>Paste the pairing credential generated for device <strong>{deviceId}</strong>. The player stores it locally and sends it only to the Business Radio server.</p>{credentialError && <div className="player-auth-error">{credentialError}</div>}<label className="review-note-label">Pairing credential<input type="password" value={credentialInput} onChange={event => setCredentialInput(event.target.value)} autoComplete="off" spellCheck={false} required placeholder="64 character device credential" /></label><div className="review-actions"><button type="button" className="button-secondary" onClick={() => { window.localStorage.removeItem(`business-radio-device-token:${deviceId}`); setCredentialInput(""); setCredentialError("Enter a device credential to connect."); }}>Clear saved credential</button><button className="button-primary">Connect player</button></div><small className="payment-footnote">Offline cached audio is available only until its authorization window expires.</small></form></div>}
+    {showSyncIssues && <div className="review-backdrop"><section className="review-dialog sync-issues-dialog" role="dialog" aria-modal="true" aria-label="Playback records needing review"><button className="review-close" onClick={() => setShowSyncIssues(false)} aria-label="Close record list"><ChevronDown size={18}/></button><span className="eyebrow">LOCAL PLAYBACK RECORDS</span><h2>Records needing review</h2><p>These records remain on this device because the server rejected their event data. They are kept here and will not be retried automatically.</p><div className="sync-issues-list">{rejectedEvents.map(event => <article key={event.clientEventId}><strong>{event.title}</strong><span>{new Date(event.startedAt).toLocaleString()}</span><small>{event.syncError}</small></article>)}</div><div className="review-actions"><button className="button-primary" onClick={() => setShowSyncIssues(false)}>Close</button></div></section></div>}
+    {credentialRequired && <div className="review-backdrop"><form className="review-dialog payment-dialog" onSubmit={event => void connectDevice(event)}><span className="review-icon success"><Radio size={19}/></span><span className="eyebrow">DEVICE AUTHENTICATION</span><h2>Connect this player</h2><p>Paste the pairing credential generated for device <strong>{deviceId}</strong>. The player stores it locally and sends it only to the Business Radio server.</p>{credentialError && <div className="player-auth-error">{credentialError}</div>}<label className="review-note-label">Pairing credential<input type="password" value={credentialInput} onChange={event => setCredentialInput(event.target.value)} autoComplete="off" spellCheck={false} required placeholder="64 character device credential" /></label><div className="review-actions"><button type="button" className="button-secondary" onClick={() => { safeStorageRemove(`business-radio-device-token:${deviceId}`); setCredentialInput(""); setCredentialError("Enter a device credential to connect."); }}>Clear saved credential</button><button className="button-primary">Connect player</button></div><small className="payment-footnote">Offline cached audio is available only until its authorization window expires.</small></form></div>}
     <audio ref={audioRef} hidden onTimeUpdate={updateAudioProgress}/><audio ref={overlayAudioRef} hidden/>
   </main>;
 }
